@@ -9,7 +9,9 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QStandardPaths, QUrl
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QPixmap, QIcon, QPainter
+from PySide6.QtCore import QByteArray, QSize
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -69,6 +71,127 @@ def configure_ui_scale():
 
 def px(value):
     return max(1, int(round(value * UI_SCALE)))
+
+
+
+def interface_icon(name):
+    shapes = {
+        'folder': '<path d="M3 6h7l2 3h9v11H3z"/>',
+        'open': '<path d="M3 7h7l2 3h9l-3 10H3z"/><path d="M3 7V4h7l2 3h7v3"/>',
+        'home': '<path d="M3 10l9-7 9 7v11h-6v-7H9v7H3z"/>',
+        'add': '<circle cx="12" cy="12" r="9"/><path d="M12 7v10M7 12h10"/>',
+        'save': '<path d="M4 3h13l4 4v14H3V3z"/><path d="M7 3v7h10V3M7 21v-7h10v7"/>',
+        'delete': '<path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7"/>',
+        'edit': '<path d="M4 16L16 4l4 4L8 20H4zM13 7l4 4"/>',
+        'refresh': '<path d="M20 7v6h-6M20 13a8 8 0 1 0-3 5"/>',
+        'mic': '<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/>',
+        'video': '<rect x="3" y="5" width="13" height="14" rx="2"/><path d="M16 10l5-4v12l-5-4"/>',
+        'document': '<path d="M5 3h9l5 5v13H5zM14 3v6h5M8 13h8M8 17h8"/>',
+        'book': '<path d="M12 5v16M12 5C8 2 3 3 2 4v15c4-1 7-1 10 2 3-3 6-3 10-2V4c-5-2-7-1-10 1z"/>',
+        'check': '<circle cx="12" cy="12" r="9"/><path d="M7 12l3 3 7-7"/>',
+        'copy': '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V3H3v13h2"/>',
+        'back': '<path d="M20 12H4M11 5l-7 7 7 7"/>',
+        'grid': '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+        'list': '<path d="M8 5h13M8 12h13M8 19h13M3 5h1M3 12h1M3 19h1"/>',
+        'play': '<path d="M7 3l15 9-15 9z" fill="white"/>',
+        'close': '<path d="M5 5l14 14M19 5L5 19"/>',
+        'up': '<path d="M5 15l7-7 7 7"/>',
+        'down': '<path d="M5 9l7 7 7-7"/>',
+        'settings': '<circle cx="12" cy="12" r="4"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4M5 5l3 3M16 16l3 3M19 5l-3 3M8 16l-3 3"/>',
+        'scissors': '<circle cx="5" cy="6" r="3"/><circle cx="5" cy="18" r="3"/><path d="M8 8l13 13M8 16L21 3"/>',
+        'spark': '<path d="M12 2l3 7 7 3-7 3-3 7-3-7-7-3 7-3z"/>',
+        'users': '<circle cx="9" cy="7" r="3"/><path d="M2 21v-4a7 7 0 0 1 14 0v4M17 4a3 3 0 0 1 0 6M18 14a5 5 0 0 1 4 5v2"/>',
+        'clock': '<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 3"/>',
+        'monitor': '<rect x="3" y="3" width="18" height="14" rx="2"/><path d="M12 17v4M7 21h10"/>',
+        'audio': '<path d="M3 10v4M7 6v12M12 2v20M17 6v12M21 10v4"/>',
+
+        "record": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4" fill="white"/>',
+        "pause": '<rect x="6" y="4" width="4" height="16" rx="1" fill="white"/><rect x="14" y="4" width="4" height="16" rx="1" fill="white"/>',
+        "stop": '<rect x="5" y="5" width="14" height="14" rx="2" fill="white"/>',
+    }
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" '
+        'viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" '
+        'stroke-linecap="round" stroke-linejoin="round">'
+        + shapes[name] + '</svg>'
+    )
+    pixmap = QPixmap(px(24), px(24))
+    pixmap.fill(Qt.GlobalColor.transparent)
+    renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
+    painter = QPainter(pixmap)
+    renderer.render(painter)
+    painter.end()
+    return QIcon(pixmap)
+
+
+
+def apply_button_icon(button, name, size=18):
+    button.setIcon(interface_icon(name))
+    button.setIconSize(QSize(px(size), px(size)))
+
+
+def icon_button(text, parent=None):
+    button = QPushButton(parent)
+    text = str(text).strip()
+    symbols = {
+        "\u21bb": "refresh",
+        "\u270e": "edit",
+        "\u00d7": "delete",
+        "\U0001f399": "mic",
+        "\u25b2": "up",
+        "\u25bc": "down",
+        "\u25b6": "play",
+        "\u2161": "pause",
+        "\u25a0": "stop",
+    }
+    if text in symbols:
+        apply_button_icon(button, symbols[text])
+        return button
+
+    clean = re.sub(
+        r"^[^\w]+", "", text
+    ).strip()
+    clean = re.sub(r"\s*\u2192$", "", clean).strip()
+    key = clean.casefold()
+
+    rules = [
+        ("configurar microfone", "mic"),
+        ("voltar para", "back"),
+        ("carregar", "open"),
+        ("abrir", "open"),
+        ("salvar", "save"),
+        ("excluir", "delete"),
+        ("recriar nomes", "users"),
+        ("recriar", "refresh"),
+        ("harmonia", "spark"),
+        ("copiar", "copy"),
+        ("cancelar", "close"),
+        ("fechar", "close"),
+        ("importar", "video"),
+        ("iniciar", "record"),
+        ("pausar", "pause"),
+        ("encerrar", "stop"),
+        ("grade", "grid"),
+        ("lista", "list"),
+        ("novo", "add"),
+        ("feminino", "add"),
+        ("masculino", "add"),
+        ("criar", "add"),
+        ("finalizar", "check"),
+    ]
+    name = next(
+        (value for word, value in rules if word in key),
+        "document"
+    )
+    button.setText(clean)
+    apply_button_icon(button, name)
+    return button
+
+
+def icon_label(name, size=20):
+    label = QLabel()
+    label.setPixmap(interface_icon(name).pixmap(px(size), px(size)))
+    return label
 
 
 def scaled_stylesheet(stylesheet):
@@ -264,7 +387,7 @@ class ProjectCard(QFrame):
         layout.setSpacing(px(8))
 
         top = QHBoxLayout()
-        icon = QLabel("▣")
+        icon = icon_label("folder")
         icon.setObjectName("ProjectIcon")
         title = QLabel(project.get("title") or "Projeto sem título")
         title.setObjectName("ProjectTitle")
@@ -293,7 +416,7 @@ class ProjectCard(QFrame):
                 summary_label.setWordWrap(True)
                 layout.addWidget(summary_label)
 
-        open_button = QPushButton("Abrir projeto  →" if not compact else "Abrir →")
+        open_button = icon_button("Abrir projeto  →" if not compact else "Abrir →")
         open_button.setObjectName("SmallRedButton")
         open_button.setCursor(Qt.CursorShape.PointingHandCursor)
         open_button.clicked.connect(lambda: on_open(project.get("id")))
@@ -326,7 +449,7 @@ class ProjectHomePage(QWidget):
         heading_box.addWidget(subtitle)
         header.addLayout(heading_box, 1)
 
-        self.new_button = QPushButton("＋  Criar Novo Episódio")
+        self.new_button = icon_button("＋  Criar Novo Episódio")
         self.new_button.setObjectName("PrimaryButton")
         self.new_button.clicked.connect(self.on_new_project)
         header.addWidget(self.new_button)
@@ -339,9 +462,9 @@ class ProjectHomePage(QWidget):
         self.search.textChanged.connect(self.refresh)
         tools.addWidget(self.search, 1)
 
-        self.grid_button = QPushButton("▦  Grade")
+        self.grid_button = icon_button("▦  Grade")
         self.grid_button.setObjectName("ViewToggleActive")
-        self.list_button = QPushButton("☷  Lista")
+        self.list_button = icon_button("☷  Lista")
         self.list_button.setObjectName("ViewToggle")
         self.grid_button.clicked.connect(lambda: self.set_view("grid"))
         self.list_button.clicked.connect(lambda: self.set_view("list"))
@@ -388,7 +511,7 @@ class ProjectHomePage(QWidget):
             empty_layout = QVBoxLayout(empty)
             empty_layout.setContentsMargins(px(24), px(34), px(24), px(34))
             empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty_icon = QLabel("▣")
+            empty_icon = icon_label("folder")
             empty_icon.setObjectName("EmptyIcon")
             empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
             message = QLabel(
@@ -397,7 +520,7 @@ class ProjectHomePage(QWidget):
             message.setObjectName("EmptyText")
             message.setAlignment(Qt.AlignmentFlag.AlignCenter)
             message.setWordWrap(True)
-            create = QPushButton("＋  Criar primeiro episódio")
+            create = icon_button("＋  Criar primeiro episódio")
             create.setObjectName("PrimaryButton")
             create.clicked.connect(self.on_new_project)
             empty_layout.addWidget(empty_icon)
@@ -517,10 +640,10 @@ class PromptSelectDialog(QDialog):
         layout.addWidget(self.list_widget, 1)
         buttons = QHBoxLayout()
         buttons.addStretch()
-        cancel = QPushButton("Cancelar")
+        cancel = icon_button("Cancelar")
         cancel.setObjectName("SecondaryButton")
         cancel.clicked.connect(self.reject)
-        choose = QPushButton("Carregar selecionado")
+        choose = icon_button("Carregar selecionado")
         choose.setObjectName("PrimaryButton")
         choose.clicked.connect(self.accept)
         buttons.addWidget(cancel)
@@ -551,10 +674,10 @@ class PromptPreviewDialog(QDialog):
         layout.addWidget(self.text, 1)
         buttons = QHBoxLayout()
         buttons.addStretch()
-        close = QPushButton("Fechar")
+        close = icon_button("Fechar")
         close.setObjectName("SecondaryButton")
         close.clicked.connect(self.reject)
-        copy = QPushButton("Copiar prompt")
+        copy = icon_button("Copiar prompt")
         copy.setObjectName("PrimaryButton")
         copy.clicked.connect(self.copy_prompt)
         buttons.addWidget(close)
@@ -583,7 +706,7 @@ class PromptLibraryPage(QWidget):
         title_box.addWidget(title)
         title_box.addWidget(subtitle)
         header.addLayout(title_box, 1)
-        new_button = QPushButton("＋  Novo Prompt")
+        new_button = icon_button("＋  Novo Prompt")
         new_button.setObjectName("PrimaryButton")
         new_button.clicked.connect(self.new_prompt)
         header.addWidget(new_button)
@@ -615,10 +738,10 @@ class PromptLibraryPage(QWidget):
         self.status = QLabel("As alterações serão salvas localmente.")
         self.status.setObjectName("Muted")
         actions.addWidget(self.status, 1)
-        delete = QPushButton("Excluir")
+        delete = icon_button("Excluir")
         delete.setObjectName("DangerButton")
         delete.clicked.connect(self.delete_prompt)
-        save = QPushButton("Salvar Prompt")
+        save = icon_button("Salvar Prompt")
         save.setObjectName("PrimaryButton")
         save.clicked.connect(self.save_prompt)
         actions.addWidget(delete)
@@ -725,15 +848,15 @@ class CharacterNameRow(QFrame):
         layout.setContentsMargins(px(6), px(3), px(5), px(3))
         layout.setSpacing(px(4))
         layout.addWidget(self.name_edit, 1)
-        refresh = QPushButton("↻")
+        refresh = icon_button("↻")
         refresh.setObjectName("MiniActionButton")
         refresh.setToolTip("Sortear outro nome")
         refresh.clicked.connect(self.on_refresh)
-        edit = QPushButton("✎")
+        edit = icon_button("✎")
         edit.setObjectName("MiniActionButton")
         edit.setToolTip("Editar nome")
         edit.clicked.connect(self.toggle_edit)
-        remove = QPushButton("×")
+        remove = icon_button("×")
         remove.setObjectName("MiniActionButton")
         remove.setToolTip("Remover personagem")
         remove.clicked.connect(self.on_remove)
@@ -778,7 +901,7 @@ class ReportEditor(QFrame):
         number.setObjectName("ReportNumber")
         header.addWidget(number)
         header.addStretch()
-        recreate = QPushButton("↻  RECRIAR RELATO")
+        recreate = icon_button("↻  RECRIAR RELATO")
         recreate.setObjectName("SmallRedButton")
         recreate.setToolTip("Preparar a recriação completa somente deste relato, mantendo tema e Prompt Mestre")
         recreate.clicked.connect(self.prepare_recreate)
@@ -791,7 +914,7 @@ class ReportEditor(QFrame):
         self.title_edit.setPlaceholderText("Título do relato")
         self.title_edit.textChanged.connect(lambda: self.changed("title"))
         title_row.addWidget(self.title_edit, 1)
-        title_refresh = QPushButton("↻")
+        title_refresh = icon_button("↻")
         title_refresh.setObjectName("MiniActionButton")
         title_refresh.setToolTip("Preparar sugestão de novo título")
         title_refresh.clicked.connect(self.prepare_title_prompt)
@@ -829,7 +952,7 @@ class ReportEditor(QFrame):
         self.ending_edit = self.add_text_field(outer, "FINAL DO RELATO", "ending", self.section.get("ending", ""), 118)
 
         harmony_row = QHBoxLayout()
-        harmony = QPushButton("✓  CRIAR HARMONIA")
+        harmony = icon_button("✓  CRIAR HARMONIA")
         harmony.setObjectName("HarmonyButton")
         harmony.clicked.connect(self.prepare_harmony_prompt)
         self.harmony_status = QLabel(self.section.get("harmony_status", "Aguardando verificação de harmonia"))
@@ -859,10 +982,10 @@ class ReportEditor(QFrame):
         self.male_layout.setSpacing(px(4))
         female_panel.panel_layout.addLayout(self.female_layout)
         male_panel.panel_layout.addLayout(self.male_layout)
-        female_add = QPushButton("＋ Feminino")
+        female_add = icon_button("＋ Feminino")
         female_add.setObjectName("SecondaryButton")
         female_add.clicked.connect(lambda: self.add_character("Feminino"))
-        male_add = QPushButton("＋ Masculino")
+        male_add = icon_button("＋ Masculino")
         male_add.setObjectName("SecondaryButton")
         male_add.clicked.connect(lambda: self.add_character("Masculino"))
         female_panel.panel_layout.addWidget(female_add)
@@ -873,10 +996,10 @@ class ReportEditor(QFrame):
 
         footer = QHBoxLayout()
         footer.addStretch()
-        recreate_names = QPushButton("↻  Recriar nomes")
+        recreate_names = icon_button("↻  Recriar nomes")
         recreate_names.setObjectName("SecondaryButton")
         recreate_names.clicked.connect(self.recreate_names)
-        save = QPushButton("✓  Salvar Relato")
+        save = icon_button("✓  Salvar Relato")
         save.setObjectName("SaveReportButton")
         save.clicked.connect(self.save_report)
         footer.addWidget(recreate_names)
@@ -892,7 +1015,7 @@ class ReportEditor(QFrame):
         label.setObjectName("FieldLabel")
         header.addWidget(label)
         header.addStretch()
-        mic = QPushButton("🎙")
+        mic = icon_button("🎙")
         mic.setObjectName("MicrophoneButton")
         mic.setToolTip("Gravação e transcrição ainda não conectadas")
         mic.clicked.connect(lambda: self.microphone_not_connected(field_key))
@@ -1173,7 +1296,7 @@ class EpisodePage(QWidget):
         prompt_desc = QLabel("Instruções originais preservadas e aplicadas à criação dos resumos e histórias.")
         prompt_desc.setObjectName("Muted")
         prompt_panel.panel_layout.addWidget(prompt_desc)
-        load_prompt = QPushButton("▤  Carregar Prompt")
+        load_prompt = icon_button("▤  Carregar Prompt")
         load_prompt.setObjectName("SmallRedButton")
         load_prompt.clicked.connect(self.load_prompt_dialog)
         prompt_panel.panel_layout.addWidget(load_prompt, 0, Qt.AlignmentFlag.AlignLeft)
@@ -1181,12 +1304,12 @@ class EpisodePage(QWidget):
 
         layout.addStretch()
         bottom = QHBoxLayout()
-        back = QPushButton("←  Voltar para Home")
+        back = icon_button("←  Voltar para Home")
         back.setObjectName("SecondaryButton")
         back.clicked.connect(self.on_back)
         bottom.addWidget(back)
         bottom.addStretch()
-        create = QPushButton("✦  CRIAR ROTEIRO")
+        create = icon_button("✦  CRIAR ROTEIRO")
         create.setObjectName("CreateEpisodeButton")
         create.setMinimumHeight(px(52))
         create.clicked.connect(self.create_episode)
@@ -1320,7 +1443,7 @@ class EpisodePage(QWidget):
         heading_box.addWidget(title)
         heading_box.addWidget(subtitle)
         top.addLayout(heading_box, 1)
-        back = QPushButton("←  Voltar para Home")
+        back = icon_button("←  Voltar para Home")
         back.setObjectName("SecondaryButton")
         back.clicked.connect(self.on_back)
         top.addWidget(back)
@@ -1397,10 +1520,10 @@ class EpisodePage(QWidget):
         self.episode_save_status = QLabel("Projeto salvo localmente. Salve cada relato e o episódio.")
         self.episode_save_status.setObjectName("Muted")
         footer.addWidget(self.episode_save_status, 1)
-        delete = QPushButton("Excluir Episódio")
+        delete = icon_button("Excluir Episódio")
         delete.setObjectName("DangerButton")
         delete.clicked.connect(self.delete_episode)
-        create_episode = QPushButton("✓  Criar Episódio")
+        create_episode = icon_button("✓  Criar Episódio")
         create_episode.setObjectName("CreateEpisodeButton")
         create_episode.clicked.connect(self.finalize_episode)
         footer.addWidget(delete)
@@ -1524,7 +1647,7 @@ class StorySelectButton(QPushButton):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(px(10), px(7), px(10), px(7))
         layout.setSpacing(px(9))
-        icon = QLabel("▤")
+        icon = icon_label("book")
         icon.setObjectName("StoryIcon")
         layout.addWidget(icon)
         texts = QVBoxLayout()
@@ -1574,10 +1697,10 @@ class MicrophoneDialog(QDialog):
         layout.addWidget(self.combo)
         buttons = QHBoxLayout()
         buttons.addStretch()
-        cancel = QPushButton("Cancelar")
+        cancel = icon_button("Cancelar")
         cancel.setObjectName("SecondaryButton")
         cancel.clicked.connect(self.reject)
-        save = QPushButton("Salvar seleção")
+        save = icon_button("Salvar seleção")
         save.setObjectName("PrimaryButton")
         save.clicked.connect(self.accept)
         buttons.addWidget(cancel)
@@ -1612,10 +1735,10 @@ class LoadProjectDialog(QDialog):
         layout.addWidget(self.list_widget, 1)
         buttons = QHBoxLayout()
         buttons.addStretch()
-        cancel = QPushButton("Cancelar")
+        cancel = icon_button("Cancelar")
         cancel.setObjectName("SecondaryButton")
         cancel.clicked.connect(self.reject)
-        load = QPushButton("Carregar selecionado")
+        load = icon_button("Carregar selecionado")
         load.setObjectName("PrimaryButton")
         load.clicked.connect(self.accept)
         buttons.addWidget(cancel)
@@ -1653,9 +1776,12 @@ class RecordingPage(QWidget):
         page_layout.addWidget(self.scroll)
         self.scroll.setWidget(self.content)
 
-        title = QLabel("▣  Estúdio de Gravação")
+        title = QLabel("Estúdio de Gravação")
         title.setObjectName("PageTitle")
-        content_layout.addWidget(title)
+        studio_heading = QHBoxLayout()
+        studio_heading.addWidget(icon_label("video", 26))
+        studio_heading.addWidget(title, 1)
+        content_layout.addLayout(studio_heading)
 
         top = QHBoxLayout()
         top.setSpacing(px(12))
@@ -1672,7 +1798,7 @@ class RecordingPage(QWidget):
         self.camera_status = QLabel("AGUARDANDO CÂMERA")
         self.camera_status.setObjectName("WaitingBadge")
         camera_header.addWidget(self.camera_status)
-        self.back_to_camera_button = QPushButton("←  Voltar para Câmera")
+        self.back_to_camera_button = icon_button("←  Voltar para Câmera")
         self.back_to_camera_button.setObjectName("SecondaryButton")
         self.back_to_camera_button.setVisible(False)
         self.back_to_camera_button.clicked.connect(self.return_to_camera)
@@ -1685,7 +1811,7 @@ class RecordingPage(QWidget):
         self.camera_preview.setObjectName("CameraPreview")
         preview_layout = QVBoxLayout(self.camera_preview)
         preview_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        preview_icon = QLabel("▣")
+        preview_icon = icon_label("video", 36)
         preview_icon.setObjectName("PreviewIcon")
         preview_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         preview_text = QLabel("CÂMERA — AGUARDANDO CONEXÃO")
@@ -1717,11 +1843,11 @@ class RecordingPage(QWidget):
         player_controls_layout = QHBoxLayout(self.player_controls)
         player_controls_layout.setContentsMargins(0, 0, 0, 0)
         player_controls_layout.setSpacing(px(7))
-        self.player_play_button = QPushButton("Ⅱ")
+        self.player_play_button = icon_button("Ⅱ")
         self.player_play_button.setObjectName("PlayButton")
         self.player_play_button.setToolTip("Reproduzir / pausar")
         self.player_play_button.clicked.connect(self.toggle_player)
-        self.player_stop_button = QPushButton("■")
+        self.player_stop_button = icon_button("■")
         self.player_stop_button.setObjectName("PlayButton")
         self.player_stop_button.setToolTip("Parar vídeo")
         self.player_stop_button.clicked.connect(self.stop_player)
@@ -1741,7 +1867,7 @@ class RecordingPage(QWidget):
 
         # ÁUDIO
         audio = Panel("Áudio")
-        audio.setFixedWidth(px(190))
+        audio.setFixedWidth(px(230))
         audio.setMinimumHeight(px(270))
         self.audio_device_label = QLabel("Aguardando dispositivo")
         self.audio_device_label.setObjectName("Muted")
@@ -1769,7 +1895,7 @@ class RecordingPage(QWidget):
         self.audio_status_label.setObjectName("Muted")
         self.audio_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         audio.panel_layout.addWidget(self.audio_status_label)
-        configure_mic = QPushButton("⚙  Configurar Microfone")
+        configure_mic = icon_button("⚙  Configurar Microfone")
         configure_mic.setObjectName("SmallRedButton")
         configure_mic.setCursor(Qt.CursorShape.PointingHandCursor)
         configure_mic.clicked.connect(self.configure_microphone)
@@ -1783,7 +1909,7 @@ class RecordingPage(QWidget):
         stories_title = QLabel("▤  Histórias da Sessão")
         stories_title.setObjectName("PanelTitle")
         stories_header.addWidget(stories_title, 1)
-        load_project = QPushButton("▰  Carregar Projeto")
+        load_project = icon_button("▰  Carregar Projeto")
         load_project.setObjectName("SmallRedButton")
         load_project.clicked.connect(self.load_project_dialog)
         stories_header.addWidget(load_project)
@@ -1829,7 +1955,7 @@ class RecordingPage(QWidget):
         self.teleprompter = QTextBrowser()
         self.teleprompter.setObjectName("Teleprompter")
         self.teleprompter.setOpenExternalLinks(False)
-        self.teleprompter.setMinimumHeight(px(205))
+        self.teleprompter.setMinimumHeight(px(500))
         self.teleprompter.setHtml(
             "<div style='color:#AAB5C0;text-align:center;padding:35px;'>"
             "Carregue um projeto para visualizar os relatos aqui."
@@ -1839,11 +1965,11 @@ class RecordingPage(QWidget):
         teleprompter_row.addWidget(self.teleprompter, 1)
         paragraph_controls = QVBoxLayout()
         paragraph_controls.setSpacing(px(7))
-        previous_paragraph = QPushButton("▲")
+        previous_paragraph = icon_button("▲")
         previous_paragraph.setObjectName("ArrowButton")
         previous_paragraph.setToolTip("Parágrafo anterior")
         previous_paragraph.clicked.connect(lambda: self.move_teleprompter(-1))
-        next_paragraph = QPushButton("▼")
+        next_paragraph = icon_button("▼")
         next_paragraph.setObjectName("ArrowButton")
         next_paragraph.setToolTip("Próximo parágrafo")
         next_paragraph.clicked.connect(lambda: self.move_teleprompter(1))
@@ -1858,11 +1984,11 @@ class RecordingPage(QWidget):
         self.voice_scroll_label.setObjectName("Muted")
         self.voice_scroll_label.setWordWrap(True)
         reading.panel_layout.addWidget(self.voice_scroll_label)
-        lower.addWidget(reading, 7)
+        lower.addWidget(reading, 8)
 
         narration = Panel("Acompanhamento do Texto")
         narration.setMinimumWidth(px(270))
-        narration.setMinimumHeight(px(300))
+        narration.setMinimumHeight(px(350))
         self.narration_indicator = QLabel("●  Aguardando integração de voz")
         self.narration_indicator.setObjectName("NarrationWaiting")
         self.narration_indicator.setWordWrap(True)
@@ -1878,34 +2004,43 @@ class RecordingPage(QWidget):
         self.add_status_legend(narration, "#F0A12B", "Regravando uma frase")
         self.add_status_legend(narration, "#36A8FF", "Retomando após interrupção")
         narration.panel_layout.addStretch()
-        lower.addWidget(narration, 3)
+        right_column = QVBoxLayout()
+        right_column.setSpacing(px(12))
+        right_column.addWidget(narration, 3)
 
         # ÚLTIMAS GRAVAÇÕES
         latest = Panel("▤  Últimas Gravações")
-        latest.setFixedWidth(px(300))
-        latest.setMinimumHeight(px(300))
+        latest.setMinimumWidth(px(300))
+        latest.setMinimumHeight(px(180))
         self.recording_rows_layout = QVBoxLayout()
         self.recording_rows_layout.setSpacing(px(7))
         latest.panel_layout.addLayout(self.recording_rows_layout, 1)
-        import_video = QPushButton("＋  Importar vídeo para testar o mini-player")
+        import_video = icon_button("＋  Importar vídeo")
         import_video.setObjectName("SecondaryButton")
         import_video.clicked.connect(self.import_video_for_review)
         latest.panel_layout.addWidget(import_video)
-        lower.addWidget(latest)
+        right_column.addWidget(latest, 2)
+        lower.addLayout(right_column, 3)
         content_layout.addLayout(lower, 5)
 
         # CONTROLES INFERIORES
         controls = QHBoxLayout()
         controls.addStretch(8)
-        start = QPushButton("◉  Iniciar Gravação")
+        start = icon_button("Iniciar Gravação")
+        start.setIcon(interface_icon("record"))
+        start.setIconSize(QSize(px(24), px(24)))
         start.setObjectName("PrimaryButton")
         start.setMinimumHeight(px(58))
         start.clicked.connect(self.recording_not_connected)
-        pause = QPushButton("Ⅱ  Pausar")
+        pause = icon_button("Pausar")
+        pause.setIcon(interface_icon("pause"))
+        pause.setIconSize(QSize(px(24), px(24)))
         pause.setObjectName("SecondaryButton")
         pause.setMinimumHeight(px(58))
         pause.clicked.connect(self.recording_not_connected)
-        finish = QPushButton("■  Encerrar Sessão")
+        finish = icon_button("Encerrar Sessão")
+        finish.setIcon(interface_icon("stop"))
+        finish.setIconSize(QSize(px(24), px(24)))
         finish.setObjectName("SecondaryButton")
         finish.setMinimumHeight(px(58))
         finish.clicked.connect(self.recording_not_connected)
@@ -2108,7 +2243,7 @@ class RecordingPage(QWidget):
                 row_layout = QHBoxLayout(row)
                 row_layout.setContentsMargins(px(5), px(5), px(7), px(5))
                 row_layout.setSpacing(px(7))
-                play = QPushButton("▶")
+                play = icon_button("▶")
                 play.setObjectName("PlayButton")
                 play.setToolTip("Assistir gravação")
                 play.clicked.connect(lambda checked=False, r=recording: self.play_recording(r))
@@ -2171,7 +2306,7 @@ class RecordingPage(QWidget):
         self.player.setSource(QUrl.fromLocalFile(path))
         self.player_controls.setVisible(True)
         self.camera_bottom_label.setText("Revisão de gravação local  •  Mini-player")
-        self.player_play_button.setText("Ⅱ")
+        apply_button_icon(self.player_play_button, "pause")
         self.player.play()
 
     def format_time(self, milliseconds):
@@ -2199,15 +2334,15 @@ class RecordingPage(QWidget):
             return
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self.player.pause()
-            self.player_play_button.setText("▶")
+            apply_button_icon(self.player_play_button, "play")
         else:
             self.player.play()
-            self.player_play_button.setText("Ⅱ")
+            apply_button_icon(self.player_play_button, "pause")
 
     def stop_player(self):
         if self.player is not None:
             self.player.stop()
-            self.player_play_button.setText("▶")
+            apply_button_icon(self.player_play_button, "play")
 
     def return_to_camera(self):
         if self.player is not None:
@@ -2330,7 +2465,17 @@ class MainWindow(QMainWindow):
     def add_page(self, name, icon, page):
         index = self.pages.addWidget(page)
         self.page_indices[name] = index
-        button = QPushButton(f"{icon}   {name}")
+        nav_icons = {
+            "Home": "home",
+            "Criar Novo Epis\u00f3dio": "add",
+            "Grava\u00e7\u00e3o": "video",
+            "Edi\u00e7\u00e3o Autom\u00e1tica": "video",
+            "Cortes (Reels/Shorts)": "scissors",
+            "Configura\u00e7\u00f5es": "settings",
+            "Prompts": "document",
+        }
+        button = QPushButton(name)
+        apply_button_icon(button, nav_icons.get(name, "document"), 20)
         button.setObjectName("NavButton")
         button.setMinimumHeight(px(48))
         button.setCursor(Qt.CursorShape.PointingHandCursor)
