@@ -1,0 +1,63 @@
+FABRICA DE VIDEOS - F0 - TESTE COM A SUA VOZ (cerca de 3 minutos)
+======================================================================
+
+COMO FAZER
+1. De dois cliques em GRAVAR_VOZ.bat (nesta mesma pasta).
+2. Espere aparecer "GRAVANDO" na janela preta.
+3. Leia o texto abaixo em voz alta, no seu ritmo natural de narracao.
+   - O que esta entre [colchetes] e INSTRUCAO: faca, mas NAO leia em voz alta.
+   - O que esta entre "aspas" depois de uma instrucao e exatamente o que deve ser dito.
+4. Ao terminar, pressione a tecla Q na janela preta para encerrar.
+   (Se esquecer, a gravacao para sozinha apos 6 minutos.)
+
+----------------------------------------------------------------------
+TEXTO PARA LER
+----------------------------------------------------------------------
+
+[Bata uma palma forte e espere 2 segundos.]
+
+Naquela noite, a cidade parecia dormir mais cedo do que de costume. O vento frio descia pela serra e fazia as janelas antigas da pensao tremerem sem parar.
+
+[ALTERACAO ESPONTANEA - o roteiro diz "Maria atravessou a estrada." Em vez disso, diga:]
+"Maria se jogou na rua."
+[e continue normalmente:]
+
+Ela carregava uma lanterna pequena e um caderno de capa azul, onde anotava tudo o que via.
+
+[RETOMADA - comece a frase, pare no meio, respire e leia a frase inteira:]
+"O vigia da fabrica abandonada con..."
+[pare, respire]
+"O vigia da fabrica abandonada contou que, desde mil novecentos e oitenta e dois, ninguem entrava naquele galpao depois das onze horas."
+
+[PAUSA PARA PENSAR - fique 4 segundos em silencio, depois continue:]
+
+Mesmo assim, Maria decidiu seguir em frente.
+
+[REPETICAO INTENCIONAL - leia com suspense, repetindo de proposito:]
+"Ela ouviu passos. Passos. Passos atras de si."
+
+[RESPIRE FUNDO, de forma audivel, e continue:]
+
+Parou, olhou para tras. Nao havia ninguem. Apenas a neblina cobrindo o caminho de pedras da estrada de Itapecerica.
+
+[ALTERACAO DE FRASE INTEIRA - o roteiro diz "Dentro do galpao, encontrou tres cadeiras viradas para a parede." Em vez disso, diga:]
+"La dentro so havia poeira e um relogio parado."
+[e continue:]
+
+O cheiro de ferrugem era tao forte que ela precisou cobrir o rosto com o lenco.
+
+[RETOMADA COM PALAVRAS DIFERENTES NAS DUAS TENTATIVAS:]
+"Foi entao que alguem sussurrou..."
+[pare, respire]
+"Foi entao que uma voz baixa chamou o nome dela: Ubirajara."
+
+Maria apagou a lanterna. O silencio voltou, pesado, como se a propria noite estivesse prendendo a respiracao.
+
+[PALAVRAS ISOLADAS - leia devagar, com cerca de 2 segundos de silencio entre cada uma:]
+Lanterna.
+Neblina.
+Ferrugem.
+Silencio.
+Caderno.
+
+[Espere 2 segundos e bata uma palma forte. Depois pressione Q.]

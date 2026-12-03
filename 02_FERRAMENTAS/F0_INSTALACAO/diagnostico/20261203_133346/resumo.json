@@ -1,0 +1,52 @@
+[
+  {
+    "caso": "base_cpu_sem_vad",
+    "estado": "OK",
+    "duracao_s": 5.6,
+    "vram_base_mb": 0,
+    "vram_pico_mb": 0,
+    "ultimo_marco": "[   5.50s] transcricao OK em 4.8 s (21.8x tempo real)",
+    "resultado": "RESULTADO {'segmentos': 15, 'palavras': 196, 'transcricao_s': 4.83, 'x_tempo_real': 21.8, 'inicio_texto': 'Naquela noite, a cidade parecia dormir mais cedo do que de costume. O vento frio disse a pela serra e fazia as janelas antigas da pens�o tremerem sem parar. Mar'}",
+    "log": "D:\\FABRICA_ARQUIVO_RESTRITO\\02_FERRAMENTAS\\F0_INSTALACAO\\diagnostico\\20261203_133346\\base_cpu_sem_vad.log"
+  },
+  {
+    "caso": "base_gpu_sem_vad",
+    "estado": "ERRO (codigo 1)",
+    "duracao_s": 0.8,
+    "vram_base_mb": 0,
+    "vram_pico_mb": 223,
+    "ultimo_marco": "[   0.63s] gerador criado; consumindo segmentos",
+    "resultado": null,
+    "log": "D:\\FABRICA_ARQUIVO_RESTRITO\\02_FERRAMENTAS\\F0_INSTALACAO\\diagnostico\\20261203_133346\\base_gpu_sem_vad.log"
+  },
+  {
+    "caso": "vad_isolado",
+    "estado": "OK",
+    "duracao_s": 0.9,
+    "vram_base_mb": 0,
+    "vram_pico_mb": 0,
+    "ultimo_marco": "[   0.72s] VAD OK: 1 trechos de fala",
+    "resultado": "RESULTADO {'trechos': 1, 'fala_s': 105.5}",
+    "log": "D:\\FABRICA_ARQUIVO_RESTRITO\\02_FERRAMENTAS\\F0_INSTALACAO\\diagnostico\\20261203_133346\\vad_isolado.log"
+  },
+  {
+    "caso": "base_cpu_com_vad",
+    "estado": "OK",
+    "duracao_s": 13.6,
+    "vram_base_mb": 0,
+    "vram_pico_mb": 0,
+    "ultimo_marco": "[  13.37s] transcricao OK em 12.5 s (8.4x tempo real)",
+    "resultado": "RESULTADO {'segmentos': 15, 'palavras': 196, 'transcricao_s': 12.5, 'x_tempo_real': 8.4, 'inicio_texto': 'Naquela noite, a cidade parecia dormir mais cedo do que de costume. O vento frio disse a pela serra e fazia as janelas antigas da pens�o tremerem sem parar. Mar'}",
+    "log": "D:\\FABRICA_ARQUIVO_RESTRITO\\02_FERRAMENTAS\\F0_INSTALACAO\\diagnostico\\20261203_133346\\base_cpu_com_vad.log"
+  },
+  {
+    "caso": "base_gpu_com_vad",
+    "estado": "ERRO (codigo 1)",
+    "duracao_s": 1.3,
+    "vram_base_mb": 0,
+    "vram_pico_mb": 223,
+    "ultimo_marco": "[   1.00s] gerador criado; consumindo segmentos",
+    "resultado": null,
+    "log": "D:\\FABRICA_ARQUIVO_RESTRITO\\02_FERRAMENTAS\\F0_INSTALACAO\\diagnostico\\20261203_133346\\base_gpu_com_vad.log"
+  }
+]

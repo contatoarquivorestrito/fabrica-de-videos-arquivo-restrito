@@ -1,0 +1,145 @@
+{
+  "data": "2026-12-03T13:11:57",
+  "modelos": {
+    "base": {
+      "repositorio": "Systran/faster-whisper-base",
+      "revisao": "ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66",
+      "licenca": "mit",
+      "pasta": "D:\\FABRICA_ARQUIVO_RESTRITO\\03_MODELOS_IA\\whisper\\base",
+      "bytes": 147886409,
+      "segundos": 16.8,
+      "arquivos": {
+        ".gitattributes": {
+          "bytes": 1477,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "README.md": {
+          "bytes": 1991,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "config.json": {
+          "bytes": 2309,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "model.bin": {
+          "bytes": 145217532,
+          "sha256": "d01c3014881c9c6f3133c182f3d2887eb6ca1c789a7538c5c007196857a0a6a9"
+        },
+        "tokenizer.json": {
+          "bytes": 2203239,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "vocabulary.txt": {
+          "bytes": 459861,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        }
+      }
+    },
+    "small": {
+      "repositorio": "Systran/faster-whisper-small",
+      "revisao": "536b0662742c02347bc0e980a01041f333bce120",
+      "licenca": "mit",
+      "pasta": "D:\\FABRICA_ARQUIVO_RESTRITO\\03_MODELOS_IA\\whisper\\small",
+      "bytes": 486215847,
+      "segundos": 53.1,
+      "arquivos": {
+        ".gitattributes": {
+          "bytes": 1477,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "README.md": {
+          "bytes": 1998,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "config.json": {
+          "bytes": 2370,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "model.bin": {
+          "bytes": 483546902,
+          "sha256": "3e305921506d8872816023e4c273e75d2419fb89b24da97b4fe7bce14170d671"
+        },
+        "tokenizer.json": {
+          "bytes": 2203239,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "vocabulary.txt": {
+          "bytes": 459861,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        }
+      }
+    },
+    "medium": {
+      "repositorio": "Systran/faster-whisper-medium",
+      "revisao": "08e178d48790749d25932bbc082711ddcfdfbc4f",
+      "licenca": "mit",
+      "pasta": "D:\\FABRICA_ARQUIVO_RESTRITO\\03_MODELOS_IA\\whisper\\medium",
+      "bytes": 1530575217,
+      "segundos": 139.9,
+      "arquivos": {
+        ".gitattributes": {
+          "bytes": 1477,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "README.md": {
+          "bytes": 2005,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "config.json": {
+          "bytes": 2257,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "model.bin": {
+          "bytes": 1527906378,
+          "sha256": "9b45e1009dcc4ab601eff815b61d80e60ce3fd8c74c1a14f4a282258286b51ae"
+        },
+        "tokenizer.json": {
+          "bytes": 2203239,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "vocabulary.txt": {
+          "bytes": 459861,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        }
+      }
+    },
+    "large-v3-turbo": {
+      "repositorio": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+      "revisao": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+      "licenca": "mit",
+      "pasta": "D:\\FABRICA_ARQUIVO_RESTRITO\\03_MODELOS_IA\\whisper\\large-v3-turbo",
+      "bytes": 1621668947,
+      "segundos": 160.5,
+      "arquivos": {
+        ".gitattributes": {
+          "bytes": 1519,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "README.md": {
+          "bytes": 1445,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "config.json": {
+          "bytes": 2263,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "model.bin": {
+          "bytes": 1617884929,
+          "sha256": "e76620f83d5f5b69efd3d87e3dc180c1bd21df9fbebacfd4335e5e1efcc018da"
+        },
+        "preprocessor_config.json": {
+          "bytes": 340,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "tokenizer.json": {
+          "bytes": 2710337,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        },
+        "vocabulary.json": {
+          "bytes": 1068114,
+          "sha256": "(arquivo pequeno, sem LFS)"
+        }
+      }
+    }
+  }
+}

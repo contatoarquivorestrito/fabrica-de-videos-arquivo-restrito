@@ -1,0 +1,22 @@
+[
+  {
+    "caso": "base_gpu_sem_vad",
+    "estado": "OK",
+    "duracao_s": 3.0,
+    "vram_base_mb": 0,
+    "vram_pico_mb": 337,
+    "ultimo_marco": "[   2.73s] transcricao OK em 2.0 s (53.9x tempo real)",
+    "resultado": "RESULTADO {'segmentos': 15, 'palavras': 196, 'transcricao_s': 1.96, 'x_tempo_real': 53.9, 'inicio_texto': 'Naquela noite, a cidade parecia dormir mais cedo do que de costume. O vento frio disse a pela serra e fazia as janelas antigas da pens�o tremerem sem parar. Mar'}",
+    "log": "D:\\FABRICA_ARQUIVO_RESTRITO\\02_FERRAMENTAS\\F0_INSTALACAO\\diagnostico\\20261203_133525\\base_gpu_sem_vad.log"
+  },
+  {
+    "caso": "base_gpu_com_vad",
+    "estado": "OK",
+    "duracao_s": 3.4,
+    "vram_base_mb": 0,
+    "vram_pico_mb": 337,
+    "ultimo_marco": "[   3.18s] transcricao OK em 2.5 s (42.8x tempo real)",
+    "resultado": "RESULTADO {'segmentos': 15, 'palavras': 196, 'transcricao_s': 2.47, 'x_tempo_real': 42.8, 'inicio_texto': 'Naquela noite, a cidade parecia dormir mais cedo do que de costume. O vento frio disse a pela serra e fazia as janelas antigas da pens�o tremerem sem parar. Mar'}",
+    "log": "D:\\FABRICA_ARQUIVO_RESTRITO\\02_FERRAMENTAS\\F0_INSTALACAO\\diagnostico\\20261203_133525\\base_gpu_com_vad.log"
+  }
+]
