@@ -190,6 +190,10 @@ class Fluxo:
         self.novo = 0.0
         self.ativo = True
 
+    # Instrumentacao (somente leitura; nao participa das decisoes)
+    medir_fila = None      # funcao -> {"fila_itens", "fila_s"} definida em main()
+    dispositivo = ""
+
     def adicionar(self, pcm):
         y = self.reamostrador.processar(pcm)
         if len(y):
@@ -215,6 +219,8 @@ class Fluxo:
 
     def decodificar(self, final=False):
         t0 = time.perf_counter()
+        pendente_s = self.novo
+        janela_s = len(self.audio) / TAXA
         if len(self.audio) >= int(0.3 * TAXA):
             palavras = self._transcrever(self.audio)
         else:
@@ -241,9 +247,16 @@ class Fluxo:
         if confirmar:
             self.confirmado_ate = confirmar[-1]["e"]
             self.cauda_confirmada = (self.cauda_confirmada + confirmar)[-10:]
+        inferencia = time.perf_counter() - t0
+        fila = self.medir_fila() if self.medir_fila else {}
         emitir("palavras", palavras=confirmar, provisorio=" ".join(w["w"] for w in pendentes),
                final=final, tempo_audio=round(self.tempo_total, 2),
-               latencia=round(time.perf_counter() - t0, 3))
+               latencia=round(inferencia, 3),
+               # campos de medicao (aditivos): hipoteses provisorias com tempos e atrasos
+               provisorias=pendentes, inferencia_s=round(inferencia, 3),
+               janela_s=round(janela_s, 2), pendente_s=round(pendente_s, 3),
+               fila_itens=fila.get("fila_itens", 0), fila_s=fila.get("fila_s", 0.0),
+               t_emissao=round(time.time(), 3), dispositivo=self.dispositivo)
 
         duracao = len(self.audio) / TAXA
         if final:
@@ -320,6 +333,19 @@ def main():
         "hotwords": HOTWORDS_PADRAO,
     }
     fluxo = Fluxo(modelo, np, parametros)
+    fluxo.dispositivo = dispositivo
+
+    def medir_fila():
+        """Audio que chegou e ainda aguarda processamento (nada e descartado)."""
+        with fila.mutex:
+            itens = list(fila.queue)
+        bytes_audio = sum(len(d) for t, d in itens if t == "A")
+        return {"fila_itens": len(itens), "fila_s": round(bytes_audio / 2 / TAXA_ENTRADA, 3)}
+
+    fluxo.medir_fila = medir_fila
+    log(f"Reconhecedor pronto: dispositivo={dispositivo} tipo={tipo}")
+    if dispositivo != "cuda":
+        log("ATENCAO: reconhecimento em CPU (queda do CUDA) - latencia maior")
     emitir("pronto", dispositivo=dispositivo, tipo=tipo, modelo=MODELO, carga_s=round(carga, 2))
 
     while True:

@@ -2,6 +2,40 @@
 
 Este arquivo registra alterações efetivamente realizadas ou decisões formalmente atualizadas. Não registrar tarefas apenas planejadas como concluídas.
 
+## 07/12/2026 (2ª etapa) — Fases B–G: destaque só nas letras, acompanhamento rápido, nova tela, continuidade persistente, medidores, modos de voz (aguardando homologação)
+
+Arquivos criados:
+- `01_PROGRAMA/continuidade.py` — progresso por relato, sessões, reinício sem apagar, montagem consolidada.
+- `01_PROGRAMA/reconhecimento/acompanhador_rapido.py` — motor visual rápido (Whisper base, GPU).
+- `01_PROGRAMA/testes/test_replay_ao_vivo.py`, `test_continuidade.py`, `verificar_interface.py`, `simular_continuidade_app.py`.
+- `01_PROGRAMA/experimentos/benchmark_acompanhador.py`, `teste_concorrencia_gpu.py`, `medir_voz_wavs.py`.
+
+Arquivos modificados:
+- `01_PROGRAMA/app.py` — destaque sem fundo; latência por palavra; integração do acompanhamento rápido; layout (menu fixo, cabeçalho rolando, painel horizontal, teleprompter largo); continuidade e botões; medidores sincronizados; alturas fixas; seletor de modo de voz e calibração.
+- `01_PROGRAMA/servicos_voz.py` — cliente `FastTrackerClient`, sinal `live_metrics`, modos de detecção e calibração de ruído no `AudioEngine` (Normal = valores originais).
+- `01_PROGRAMA/alinhamento_leitura.py` — só adições: `prever_detalhado` e `acompanhar_continuidade`.
+- `01_PROGRAMA/reconhecimento/reconhecedor_tempo_real.py` — só campos aditivos no evento (etapa anterior); lógica intocada.
+
+Testes: golden + continuidade 16/16 OK; replay ao vivo idêntico; simulação de continuidade OK; verificação de interface OK em duas resoluções. Detalhes em STATUS_PROJETO.md, seção 0-D.
+
+## 07/12/2026 — Latência visual do teleprompter e destaque #FFF59D (aguardando teste do usuário)
+
+Backup prévio: `08_BACKUPS/ANTES_LATENCIA_TELEPROMPTER_20261207_220145` (app.py, servicos_voz.py, alinhamento_leitura.py, reconhecimento/reconhecedor_tempo_real.py + SHA256.txt).
+
+Arquivos criados:
+- `01_PROGRAMA/testes/test_regressao_montagem.py` — golden da sessão aprovada, cenário erro + 2 retomadas, prévia sem efeito colateral, silêncio não avança, parâmetros ao vivo aprovados.
+- `01_PROGRAMA/testes/resultados/` — resultados das execuções antes/depois.
+
+Arquivos modificados:
+- `01_PROGRAMA/app.py` — `TP_COLORS["lida"] = "#FFF59D"`; `tp_preview_unit` (posição visual separada da confirmada); `_refresh_highlight` pinta a prévia; `_words_received` calcula a prévia; novos `_live_metrics_received` e `_record_latency` (CSV de latência, aviso de fila crescente e de CPU).
+- `01_PROGRAMA/alinhamento_leitura.py` — somente ADIÇÃO de `ReadingAligner.prever_detalhado` / `prever` (somente leitura). Nenhum método existente alterado.
+- `01_PROGRAMA/servicos_voz.py` — sinal `RecognizerClient.live_metrics(dict)` emitido antes de `words_received` (assinatura preservada).
+- `01_PROGRAMA/reconhecimento/reconhecedor_tempo_real.py` — evento `palavras` com campos ADITIVOS (`provisorias` com tempos, `inferencia_s`, `janela_s`, `pendente_s`, `fila_itens`, `fila_s`, `t_emissao`, `dispositivo`); registro do dispositivo/queda para CPU no stderr. Parâmetros, intervalo, janela e confirmação inalterados.
+
+Não alterado: parâmetros do reconhecimento, buffer de captura (250 ms), `transcrever_audio.py`, finalização/montagem, câmera, persistência, gravações.
+
+Testes: regressão 8/8 OK (golden idêntico antes e depois); trabalhador na GPU com o WAV aprovado: CUDA ok, sem atraso progressivo.
+
 ## 04/12/2026 (2ª etapa) — Estúdio inteligente: medidor real, reconhecimento em tempo real, teleprompter acompanhado pela voz e regravação não destrutiva
 
 Backup prévio: `08_BACKUPS/ANTES_ESTUDIO_INTELIGENTE_20261204_222836` (app.py, servicos_voz.py, reconhecimento/transcrever_audio.py e os 4 documentos).

@@ -3,6 +3,17 @@
 
 Você está continuando um projeto existente de aplicação desktop para Windows chamado **Fábrica de Vídeos — Arquivo Restrito**.
 
+## 0. SITUAÇÃO EM 07/12/2026 — LEIA PRIMEIRO
+
+- A montagem automática aprovada usa as palavras do RECONHECIMENTO AO VIVO, porque o botão "Encerrar Sessão" pula a passagem final (ver STATUS, seção 0-C). Não alterar os parâmetros ao vivo (beam 5, intervalo 0,8 s, janela 12 s) sem nova aprovação e novo teste da montagem.
+- As Fases B–G (STATUS, seção 0-D) foram implementadas e testadas automaticamente, mas AGUARDAM A HOMOLOGAÇÃO do usuário.
+- O acompanhamento rápido (Whisper base na GPU) é SÓ VISUAL; a montagem continua vindo do reconhecedor principal. Os modos de voz alteram só a detecção.
+- O progresso de cada relato fica em `04_PROJETOS/<projeto>/continuidade.json` (não apagar).
+- Antes de qualquer alteração no alinhamento, no reconhecimento ou na gravação, rodar (dentro de `01_PROGRAMA`):
+  `.venv\Scripts\python.exe -m unittest testes\test_regressao_montagem.py testes\test_continuidade.py`
+  `.venv\Scripts\python.exe testes\test_replay_ao_vivo.py`
+- Próxima tarefa: o usuário faz o teste real (ver ROADMAP, etapa atual) e envia o `01_PROGRAMA/logs/latencia_palavras_*.csv` mais recente.
+
 ## 1. REPOSITÓRIO OFICIAL
 
 GitHub público:

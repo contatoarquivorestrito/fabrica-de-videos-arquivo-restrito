@@ -1,7 +1,57 @@
 # FABRICA DE VIDEOS — ARQUIVO RESTRITO
 # STATUS OFICIAL DO PROJETO
 
-Atualizado em: 04/12/2026 (seção 0); demais seções de 26/11/2026.
+Atualizado em: 07/12/2026 (seções 0-D e 0-C); demais seções de 26/11/2026.
+
+## 0-D. ATUALIZAÇÃO 07/12/2026 (2ª etapa) — FASES B–G (AGUARDANDO HOMOLOGAÇÃO DO USUÁRIO)
+
+O teste real da etapa 0-C NÃO homologou a etapa (latência percebida igual, destaque como caixa, botão voltando a "Iniciar", medidores diferentes, caixas mexendo). Esta etapa corrige esses pontos. **Nada abaixo está homologado**: tudo depende do teste real ao microfone.
+
+Backups: `08_BACKUPS/ANTES_FASES_B_G_20261207_225225` e `08_BACKUPS/ANTES_FASE_F_20261207_233400` (com SHA-256).
+
+Implementado:
+- **B — Teleprompter**: destaque só na cor das letras (`#FFF59D`), sem fundo/caixa (fundo transparente em todos os estados). Medição de latência POR PALAVRA (`logs/latencia_palavras_*.csv`; mediana, p90, p95 e máximo gravados no log ao encerrar). Novo **acompanhamento rápido** (`reconhecimento/acompanhador_rapido.py`): Whisper `base` na GPU (float16, beam 1, janela 3 s, passo 0,45 s), só visual, avança no máximo 12 palavras à frente da posição confirmada, só em continuidade e só com voz detectada. Caixa "Acompanhamento rápido" no teleprompter liga/desliga (ligado por padrão). Não entra na sessão, no alinhador, na continuidade nem na montagem.
+  - Benchmark: `base` na CPU 0,54–1,83 s (CPU já 51% ocupada) → reprovado; na GPU 0,087 s → escolhido pelo usuário.
+  - Concorrência na GPU: inferência do reconhecedor principal subiu de ~0,71 s para ~1,05–1,24 s; tomadas e unidades da montagem idênticas; cortes iguais ou a até 40 ms (sem o motor os cortes já variam 0,84 s entre execuções em tempo real).
+- **C — Tela**: menu lateral fixo desde o topo; cabeçalho rola junto com a página; uma única rolagem geral; "Acompanhamento do Texto" horizontal acima do teleprompter (todos os componentes preservados); teleprompter em largura total; roda do mouse independente no teleprompter e nas ocorrências.
+- **D — Continuidade persistente** (`01_PROGRAMA/continuidade.py`, arquivo `04_PROJETOS/<projeto>/continuidade.json`, gravação atômica + `.bak`): botões Iniciar / Pausar / Continuar Gravação; após encerrar sessão incompleta ou reabrir o programa o botão mostra "Continuar Gravação" e o teleprompter mostra o já lido em amarelo e posiciona na próxima palavra; "↺ Reiniciar do Zero" com confirmação (marca sessões como descartadas, não apaga arquivos); aviso de roteiro alterado; várias sessões; **montagem consolidada** `relato_N_consolidado_<data>.wav` (a sessão mais recente vale nas unidades repetidas; recortes em limites de palavra; nenhum WAV original alterado). Posição salva a cada 10 s, na pausa, ao continuar, ao trocar de relato e ao encerrar — sempre a posição CONFIRMADA (nunca a prévia).
+- **E — Medidores**: as duas colunas mostram o mesmo sinal mono (mesmo nível e mesmo marcador de pico); rótulos com altura fixa (nenhuma caixa muda de tamanho).
+- **F — Voz suave / Sussurro**: seletor Normal / Voz suave / Sussurro e botão "Calibrar" no painel Áudio. Alteram SOMENTE a detecção "voz/silêncio" e a escala do medidor (Normal = valores originais 14 dB / -66 dBFS). Não alteram o áudio gravado nem o enviado ao reconhecimento. Ganho no reconhecimento: NÃO implementado (mudaria a fonte da montagem).
+- **G — Audiovisual**: somente o esquema `midias {audio, video, offset_video_s}` em cada sessão do `continuidade.json`. A câmera não está integrada; continuidade audiovisual NÃO está pronta.
+
+Testes realizados (07/12/2026):
+- `testes/test_regressao_montagem.py` + `testes/test_continuidade.py`: 16/16 OK após as fases D e F (golden da sessão aprovada idêntico).
+- `testes/test_replay_ao_vivo.py`: replay determinístico do reconhecedor ao vivo idêntico à referência (62 palavras, cuda).
+- `testes/simular_continuidade_app.py` (pasta temporária; gravação aprovada só lida): sessão 1 encerrada no meio → botão "Continuar Gravação", próxima palavra 31; app fechado e reaberto → mesmo botão e posição, 30 palavras em amarelo; sessão 2 → montagem consolidada com as mesmas unidades da montagem aprovada.
+- `testes/verificar_interface.py` em 1920×1020 (escala 1,148) e 1366×728: nenhuma palavra com fundo; nenhuma caixa mudou de geometria em 200 quadros; medidores sempre iguais; outras páginas sem rolagem.
+- `experimentos/medir_voz_wavs.py` (somente leitura): ruído de fundo ≈ -97 dBFS, fala normal p90 ≈ -36 dBFS. Não há gravação de sussurro para medir.
+- Compilação OK nos dois ambientes (`.venv` e `venv_reconhecimento`).
+
+Problemas conhecidos / pendências:
+- Botão "Encerrar Sessão" continua pulando a passagem final (ver 0-C) — mantido por decisão do usuário.
+- Já existiam antes desta etapa (não tocados): sobreposição do rótulo "Final" no painel "Estrutura da Gravação" e texto "Configurar Microfo" cortado.
+- Se o computador desligar à força durante a gravação, o cabeçalho do WAV fica incompleto (reparo não implementado).
+- Modos Voz suave/Sussurro sem calibração com amostras reais de sussurro.
+
+## 0-C. ATUALIZAÇÃO 07/12/2026 — LATÊNCIA VISUAL DO TELEPROMPTER (AGUARDANDO TESTE DO USUÁRIO)
+
+Versão aprovada de referência: commit `edfc49a` / backup `08_BACKUPS/VERSAO_APROVADA_VOZ_20261207_214728`.
+Backup antes desta etapa: `08_BACKUPS/ANTES_LATENCIA_TELEPROMPTER_20261207_220145` (com SHA-256).
+
+Implementado (NÃO homologado — depende do teste real do usuário ao microfone):
+- Destaque das palavras lidas em amarelo-claro `#FFF59D` (antes `#FFD84A`). Fontes, layout e demais cores inalterados.
+- Prévia visual: o destaque avança com as hipóteses provisórias do reconhecedor e com as 2 palavras retidas pelo alinhador (`ReadingAligner.prever`), apenas em continuidade, no máximo 8 palavras à frente, probabilidade ≥ 0,5, parando na primeira divergência. Não altera o alinhador, a confirmação nem a montagem. Sem provisórias (silêncio/pausa) o destaque volta à posição confirmada.
+- Instrumentação: `01_PROGRAMA/logs/latencia_AAAAMMDD_HHMMSS.csv` por sessão (inferência, janela, fila de áudio, atraso IPC, atraso de confirmação, atraso visual MEDIDO e atraso do buffer Qt ESTIMADO em colunas separadas); aviso na interface se a fila crescer em 5 eventos seguidos (>2 s) ou se o reconhecimento cair para CPU.
+
+Decisão do usuário: o reconhecimento ao vivo ficou INTOCADO (beam 5, intervalo 0,8 s, janela 12 s, VAD, hotwords). Motivo: descobriu-se que a montagem aprovada foi gerada com as palavras do reconhecimento ao vivo (ver "Problema conhecido").
+
+Testes realizados:
+- Regressão `01_PROGRAMA/testes/test_regressao_montagem.py`: 8/8 OK. O golden da sessão aprovada `audio_20261207_213424` foi executado ANTES e DEPOIS das alterações: alinhamento, tomadas, segmentos e revisão idênticos aos salvos (`testes/resultados/golden_antes_*.json` e `golden_depois_*.json`).
+- Trabalhador na GPU com o WAV aprovado em ritmo real: CUDA float16 confirmado; inferência 0,6–1,17 s por decodificação (beam 5); fila estável 0,5–1,2 s durante 41 s, sem crescimento progressivo.
+
+Estimativa (a confirmar pelo CSV no teste real): a prévia antecipa o destaque em cerca de uma decodificação (~0,9 s) mais as 2 palavras retidas. Com beam 5 ao vivo, a meta de < 500 ms NÃO é atingível: só a inferência leva 0,6–1,2 s.
+
+Problema conhecido (não corrigido, por decisão do usuário): o botão "Encerrar Sessão" (`app.py`, `finish.clicked.connect(self.finish_recording)`) recebe `checked=False` como `transcribe`, então a passagem final sobre o arquivo completo nunca é executada e a montagem usa as palavras ao vivo (`fonte_palavras = "reconhecimento em tempo real"`).
 
 ## 0-B. ATUALIZAÇÃO 04/12/2026 (2ª etapa) — ESTÚDIO INTELIGENTE
 

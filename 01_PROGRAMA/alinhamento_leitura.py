@@ -387,6 +387,40 @@ class ReadingAligner:
         if self.sequencia_divergente == 3:
             self.eventos.append({"tipo": "divergencia", "tempo": h["s"], "unidade": self.cursor})
 
+    # -- previa visual (somente leitura) -------------------------------------
+    def prever_detalhado(self, provisorias, max_avanco=8, prob_min=0.5):
+        """Posicao VISUAL antecipada da leitura, sem alterar NENHUM estado.
+
+        Usa as palavras ja confirmadas mas retidas pelo lookahead
+        (self.pendentes) e as hipoteses provisorias do reconhecedor. So
+        considera continuidade a partir do cursor (nunca saltos/regravacoes)
+        e para na primeira palavra que nao confere com o roteiro.
+        Retorna (unidade, fim_em_segundos) ou (None, None).
+        """
+        if self.n == 0:
+            return None, None
+        seq = list(self.pendentes) + [
+            u for u in expandir_hipotese([w for w in (provisorias or [])
+                                          if float(w.get("p", 0.0)) >= prob_min])]
+        c, fim = self.cursor, None
+        for h in seq:
+            achou = None
+            for k in range(c, min(c + 2, self.n)):
+                sk = similaridade(h["n"], self.ref[k])
+                # palavras comuns so contam na posicao exata
+                if sk >= 0.7 and (k == c or (h["n"] not in STOPWORDS and sk >= 0.8)):
+                    achou = k
+                    break
+            if achou is None or achou + 1 - self.cursor > max_avanco:
+                break
+            c, fim = achou + 1, h["e"]
+        if c <= self.cursor:
+            return None, None
+        return c, fim
+
+    def prever(self, provisorias, max_avanco=8, prob_min=0.5):
+        return self.prever_detalhado(provisorias, max_avanco, prob_min)[0]
+
     # -- consultas para a interface -----------------------------------------
     def estado_unidade(self, u):
         if self.lidas[u] or u in self.implicitas:
@@ -428,6 +462,50 @@ class ReadingAligner:
             "puladas": sorted(self.puladas),
             "lidas": [[list(x) for x in l] for l in self.lidas],
         }
+
+
+# --------------------------------------------------------------------------
+# Acompanhamento visual rapido (somente exibicao; nao participa da montagem)
+# --------------------------------------------------------------------------
+
+def acompanhar_continuidade(ref, cursor, palavras, recuo=6, avanco=12, prob_min=0.4):
+    """Posicao visual a partir de hipoteses de uma janela curta de audio.
+
+    ref: lista de unidades normalizadas do roteiro; cursor: proxima unidade
+    ainda nao destacada; palavras: [{w, s, e, p}] da janela (pode repetir
+    trechos ja lidos). Procura a hipotese em continuidade com o roteiro entre
+    cursor-recuo e cursor+2, exigindo duas unidades seguidas em concordancia
+    (ou uma palavra de conteudo exata na posicao do cursor). Nunca salta.
+    Retorna (nova_posicao, {unidade: fim_em_segundos}) ou (cursor, {}).
+    """
+    hip = expandir_hipotese([w for w in palavras if float(w.get("p", 0.0)) >= prob_min])
+    n = len(ref)
+    melhor = (cursor, {})
+    if not hip or cursor >= n:
+        return melhor
+    for inicio_h in range(len(hip)):
+        for p0 in range(max(0, cursor - recuo), min(n, cursor + 3)):
+            if similaridade(hip[inicio_h]["n"], ref[p0]) < 0.8:
+                continue
+            caminho, j = [(p0, hip[inicio_h]["e"])], p0 + 1
+            for h in hip[inicio_h + 1:]:
+                achou = None
+                for k in range(j, min(j + 2, n)):
+                    if similaridade(h["n"], ref[k]) >= 0.7 and (k == j or h["n"] not in STOPWORDS):
+                        achou = k
+                        break
+                if achou is None:
+                    break
+                caminho.append((achou, h["e"]))
+                j = achou + 1
+            ancora_unica = (len(caminho) == 1 and p0 == cursor and ref[p0] not in STOPWORDS
+                            and len(ref[p0]) >= 5 and hip[inicio_h]["n"] == ref[p0])
+            if len(caminho) < 2 and not ancora_unica:
+                continue
+            fim = min(caminho[-1][0] + 1, cursor + avanco)
+            if fim > melhor[0]:
+                melhor = (fim, {u: e for u, e in caminho if cursor <= u < fim})
+    return melhor
 
 
 # --------------------------------------------------------------------------

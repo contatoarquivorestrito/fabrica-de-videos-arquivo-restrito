@@ -42,6 +42,7 @@ PASTA_LOGS = PASTA_PROGRAMA / "logs"
 PYTHON_RECONHECIMENTO = RAIZ / "02_FERRAMENTAS" / "venv_reconhecimento" / "Scripts" / "python.exe"
 SCRIPT_TRANSCRICAO = PASTA_PROGRAMA / "reconhecimento" / "transcrever_audio.py"
 SCRIPT_TEMPO_REAL = PASTA_PROGRAMA / "reconhecimento" / "reconhecedor_tempo_real.py"
+SCRIPT_ACOMPANHADOR = PASTA_PROGRAMA / "reconhecimento" / "acompanhador_rapido.py"
 PASTA_MODELO = RAIZ / "03_MODELOS_IA" / "whisper" / "large-v3-turbo"
 
 TAXA_AMOSTRAGEM = 48000
@@ -215,6 +216,41 @@ class AudioEngine(QObject):
     VOZ_MINIMA_DB = -66.0     # aceita microfone com ganho baixo
     SEGURA_VOZ = 0.35         # s
 
+    # Modos de deteccao de voz (Fase F). Alteram SOMENTE a decisao
+    # "voz detectada / silencio" (indicadores da tela e filtro do
+    # acompanhamento rapido). O audio gravado e o audio enviado ao
+    # reconhecimento (fonte da montagem) nao mudam em nenhum modo.
+    # "normal" = valores originais, comportamento identico ao anterior.
+    MODOS_DETECCAO = {
+        "normal": {"rotulo": "Normal", "limiar_db": 14.0, "minima_db": -66.0},
+        "suave": {"rotulo": "Voz suave", "limiar_db": 9.0, "minima_db": -72.0},
+        "sussurro": {"rotulo": "Sussurro", "limiar_db": 6.0, "minima_db": -78.0},
+    }
+    CALIBRACAO_S = 3.0
+
+    def set_detection_mode(self, modo):
+        """Aplica um modo de deteccao (atributos da instancia; a classe guarda
+        os valores originais)."""
+        cfg = self.MODOS_DETECCAO.get(modo) or self.MODOS_DETECCAO["normal"]
+        self.detection_mode = modo if modo in self.MODOS_DETECCAO else "normal"
+        self.LIMIAR_VOZ_DB = cfg["limiar_db"]
+        self.VOZ_MINIMA_DB = cfg["minima_db"]
+        LOG.info("Modo de deteccao de voz: %s (limiar %.0f dB, minima %.0f dBFS)",
+                 self.detection_mode, self.LIMIAR_VOZ_DB, self.VOZ_MINIMA_DB)
+
+    def calibrate_noise(self):
+        """Inicia a calibracao do ruido de fundo: as janelas de 100 ms dos
+        proximos CALIBRACAO_S segundos (o usuario fica em silencio) viram a
+        referencia do piso. Devolve False se a captura nao estiver ativa."""
+        if not self.monitoring:
+            return False
+        self._calibration = []
+        return True
+
+    @property
+    def calibrating(self):
+        return self._calibration is not None
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._source = None
@@ -239,6 +275,9 @@ class AudioEngine(QObject):
         self._zero_since = None
         self._voice_change_at = 0.0
         self._error_reported = False
+        self.detection_mode = "normal"
+        self._calibration = None
+        self.calibration_result = None
         # O sinal QAudioSource.stateChanged nao funciona no PySide6 6.12
         # (QAudio::State nao convertido); o estado e verificado por timer.
         self._watchdog = QTimer(self)
@@ -330,6 +369,7 @@ class AudioEngine(QObject):
     def _close_source(self):
         source = self._source
         self._source = self._io = None
+        self._calibration = None
         self._watchdog.stop()
         if source is not None:
             source.stop()
@@ -372,6 +412,17 @@ class AudioEngine(QObject):
             self._windows.append(janela_db)
             del self._windows[:-30]
             alvo = max(-90.0, min(-30.0, min(self._windows)))
+            if self._calibration is not None:
+                self._calibration.append(janela_db)
+                if len(self._calibration) >= int(self.CALIBRACAO_S * 10):
+                    # referencia = mediana do silencio medido (robusta a cliques)
+                    ordenadas = sorted(self._calibration)
+                    piso = max(-90.0, min(-30.0, ordenadas[len(ordenadas) // 2]))
+                    self._windows = [piso] * 30
+                    self.noise_floor = alvo = piso
+                    self.calibration_result = piso
+                    self._calibration = None
+                    LOG.info("Calibracao de ruido: piso %.1f dBFS", piso)
             if len(self._windows) < 5:
                 self.noise_floor = alvo
             else:
@@ -528,10 +579,13 @@ class RecognizerClient(QObject):
     state_changed = Signal(str, str)        # codigo, texto
     ready = Signal(dict)
     words_received = Signal(list, str, bool)  # confirmadas, provisorio, final
+    live_metrics = Signal(dict)             # evento palavras completo (antes de words_received)
     paused_ack = Signal()
     stream_closed = Signal(str)
     file_result = Signal(dict)
     error_occurred = Signal(str, bool)      # texto, fatal
+    NOME = "Reconhecedor"
+    SCRIPT = SCRIPT_TEMPO_REAL
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -555,16 +609,16 @@ class RecognizerClient(QObject):
     def start(self):
         if self.running:
             return True
-        problemas = verificar_reconhecimento()
+        problemas = verificar_reconhecimento(self.SCRIPT)
         if problemas:
             texto = "\n".join(problemas)
-            LOG.error("Reconhecimento indisponível: %s", texto)
+            LOG.error("%s indisponível: %s", self.NOME, texto)
             self._set_state("erro", texto)
             self.error_occurred.emit(texto, True)
             return False
         process = QProcess(self)
         process.setProcessEnvironment(_ambiente_reconhecimento())
-        process.setWorkingDirectory(str(SCRIPT_TEMPO_REAL.parent))
+        process.setWorkingDirectory(str(self.SCRIPT.parent))
         process.readyReadStandardOutput.connect(self._read_stdout)
         process.readyReadStandardError.connect(self._read_stderr)
         process.finished.connect(self._finished)
@@ -572,8 +626,8 @@ class RecognizerClient(QObject):
         self._process = process
         self._buffer = b""
         self._set_state("carregando", "Iniciando reconhecedor")
-        process.start(str(PYTHON_RECONHECIMENTO), ["-u", str(SCRIPT_TEMPO_REAL)])
-        LOG.info("Reconhecedor iniciado (PID pendente)")
+        process.start(str(PYTHON_RECONHECIMENTO), ["-u", str(self.SCRIPT)])
+        LOG.info("%s iniciado (PID pendente)", self.NOME)
         return True
 
     def _write(self, kind, payload):
@@ -630,6 +684,8 @@ class RecognizerClient(QObject):
             self._set_state("pronto", f"{msg.get('modelo')} · {msg.get('dispositivo')} · {msg.get('tipo')}")
             self.ready.emit(msg)
         elif evento == "palavras":
+            msg["t_recebido"] = time.time()
+            self.live_metrics.emit(msg)
             self.words_received.emit(msg.get("palavras", []), msg.get("provisorio", ""), bool(msg.get("final")))
         elif evento == "pausado":
             self.paused_ack.emit()
@@ -666,6 +722,24 @@ class RecognizerClient(QObject):
         LOG.error(texto)
         self._set_state("erro", texto)
         self.error_occurred.emit(texto, True)
+
+
+class FastTrackerClient(RecognizerClient):
+    """Motor de acompanhamento rapido (somente visual do teleprompter).
+
+    Processo separado (Whisper base na GPU). Suas palavras NUNCA entram na
+    montagem, no alinhador confirmado nem na continuidade."""
+
+    fast_words = Signal(dict)
+    NOME = "Acompanhamento rápido"
+    SCRIPT = SCRIPT_ACOMPANHADOR
+
+    def _dispatch(self, msg):
+        if msg.get("evento") == "rapido":
+            msg["t_recebido"] = time.time()
+            self.fast_words.emit(msg)
+        else:
+            super()._dispatch(msg)
 
 
 # --------------------------------------------------------------------------

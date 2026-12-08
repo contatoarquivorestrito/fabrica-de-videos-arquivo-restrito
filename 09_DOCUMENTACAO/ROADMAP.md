@@ -2,6 +2,29 @@
 
 Este roadmap distingue preparação, código existente, implementação funcional e validação. Marcar uma tarefa como concluída somente quando houver evidência suficiente.
 
+## ETAPA ATUAL — FASES B–G DO ESTÚDIO (07/12/2026, 2ª etapa)
+
+- [x] B: destaque só nas letras; latência por palavra; acompanhamento rápido na GPU (com liga/desliga).
+- [x] C: menu fixo, cabeçalho rolando, painel horizontal, teleprompter em largura total.
+- [x] D: continuidade persistente, Continuar/Reiniciar do Zero, montagem consolidada.
+- [x] E: medidores sincronizados e caixas estáveis.
+- [x] F: modos Normal / Voz suave / Sussurro + calibração (só detecção).
+- [x] G: esquema de mídias para vídeo (somente esquema).
+- [x] Testes automáticos (golden, replay ao vivo, continuidade, interface).
+- [ ] Teste real do usuário: leitura longa com erro, pausa, encerrar no meio, fechar e reabrir, continuar em 3 sessões, voz baixa e sussurro; enviar `logs/latencia_palavras_*.csv`.
+- [ ] Ouvir e aprovar a montagem consolidada.
+- [ ] Futuro: ganho no reconhecimento para sussurro (exige amostras e novo teste da montagem); reparo de WAV após queda de energia; integração da câmera e continuidade audiovisual; corrigir os defeitos visuais antigos ("Final" sobreposto, "Configurar Microfo").
+
+## ETAPA ANTERIOR — LATÊNCIA DO TELEPROMPTER (07/12/2026)
+
+- [x] Destaque `#FFF59D`.
+- [x] Prévia visual pelas hipóteses provisórias (sem afetar a montagem).
+- [x] Instrumentação de latência (CSV) e verificação de CUDA.
+- [x] Testes de regressão da montagem (golden antes/depois idêntico).
+- [ ] Teste real do usuário: leitura longa + erro proposital + 2 retomadas; conferir o CSV de latência.
+- [ ] Decidir se corrige o botão "Encerrar Sessão" (passagem final nunca executada). Exige novo teste da montagem.
+- [ ] Só depois disso, e se o usuário quiser: avaliar beam 1, intervalo de 0,3–0,4 s e buffer menor (afetam a fonte da montagem atual).
+
 ## FASE 0 — REPOSITÓRIO E DOCUMENTAÇÃO
 
 - [x] Inicializar Git na pasta local.
