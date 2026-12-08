@@ -43,6 +43,21 @@ Examine os arquivos reais antes de afirmar que uma funcionalidade existe ou est�
 - FFmpeg, SQLite e Faster-Whisper são tecnologias previstas; não presumir integração concluída.
 - O código de `app.py` foi lido corretamente em UTF-8 com `Get-Content -Encoding utf8`.
 
+Atualização 04/12/2026 (prevalece sobre os itens acima sobre microfone, gravação e IA):
+- Gravação real de voz (WAV 48 kHz mono 16 bits) com pausa/retomada e transcrição pós-gravação estão implementadas e testadas automaticamente; ver `STATUS_PROJETO.md`, seção 0.
+- Dois ambientes Python que NÃO devem ser misturados:
+  - Aplicativo: `01_PROGRAMA\.venv\Scripts\python.exe` (PySide6). Executa `app.py` e `servicos_voz.py`.
+  - Reconhecimento: `02_FERRAMENTAS\venv_reconhecimento\Scripts\python.exe` (Faster-Whisper/CUDA). Executa `01_PROGRAMA\reconhecimento\transcrever_audio.py`, chamado pelo app via `QProcess`.
+- Modelos são usados offline em `03_MODELOS_IA\whisper`; não baixar modelos.
+- Iniciar o aplicativo: `01_PROGRAMA\.venv\Scripts\python.exe 01_PROGRAMA\app.py` (a partir de `D:\FABRICA_ARQUIVO_RESTRITO`).
+- Gravações ficam em `04_PROJETOS` (local, ignorado pelo Git; nunca publicar).
+
+Atualização 04/12/2026 (2ª etapa): estúdio inteligente implementado — ver `STATUS_PROJETO.md`, seção 0-B.
+- Módulos: `servicos_voz.py` (captura/cliente), `alinhamento_leitura.py` (acompanhamento e montagem), `reconhecimento/reconhecedor_tempo_real.py` (trabalhador persistente no venv_reconhecimento).
+- No Windows, o trabalhador NÃO pode usar leitura bloqueante do stdin em thread (trava o carregamento de DLLs); usa `PeekNamedPipe`.
+- Log técnico: `01_PROGRAMA/logs/estudio.log`.
+- Pendente: teste manual do usuário falando ao microfone; integração da câmera.
+
 Use `STATUS_PROJETO.md` e `ROADMAP.md` para o estado mais atualizado. Não transforme estruturas visuais em funcionalidades concluídas.
 
 ## 4. ORGANIZAÇÃO E FERRAMENTAS

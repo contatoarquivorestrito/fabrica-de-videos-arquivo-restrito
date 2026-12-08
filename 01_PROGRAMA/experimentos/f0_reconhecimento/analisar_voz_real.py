@@ -45,7 +45,10 @@ ISOLADAS = ["lanterna", "neblina", "ferrugem", "silêncio", "caderno"]
 
 
 def normalizar(texto):
-    texto = unicodedata.normalize("NFC", texto.lower())
+    texto = unicodedata.normalize("NFD", texto.lower())
+    texto = "".join(
+        c for c in texto if unicodedata.category(c) != "Mn"
+    )
     texto = re.sub(r"[^\w\s]", " ", texto)
     return texto.split()
 
@@ -124,13 +127,13 @@ def main():
                     hip, ["mil", "novecentos", "e", "oitenta", "e", "dois"]) \
                     or "1982" in hip
             else:
-                verif[rotulo] = contem_sequencia(hip, seq)
+                verif[rotulo] = contem_sequencia(hip, normalizar(" ".join(seq)))
 
         # precisao dos horarios nas palavras isoladas (ultimos trechos de som)
         erros_ts = {}
         trechos_finais = som[-7:]
         for alvo in ISOLADAS:
-            cand = [w for w in palavras if normalizar(w.word) == [alvo]]
+            cand = [w for w in palavras if normalizar(w.word) == normalizar(alvo)]
             if not cand:
                 erros_ts[alvo] = None
                 continue

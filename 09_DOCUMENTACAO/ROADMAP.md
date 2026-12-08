@@ -50,19 +50,23 @@ As opções que atualmente usam `PlaceholderPage` não devem ser consideradas te
 ## FASE 3 — ESTÚDIO DE GRAVAÇÃO
 
 - [ ] Integrar câmera e pré-visualização real.
-- [ ] Integrar microfone e seleção de dispositivo.
-- [ ] Implementar medidor de áudio real.
-- [ ] Implementar gravação, pausa e encerramento.
+- [x] Integrar microfone e seleção de dispositivo (04/12/2026 — testado automaticamente; falta validação visual do usuário).
+- [x] Implementar medidor de áudio real (04/12/2026).
+- [x] Implementar gravação de áudio, pausa e encerramento — WAV 48 kHz mono 16 bits (04/12/2026).
+- [ ] Gravação de vídeo da câmera sincronizada com o áudio.
 - [ ] Implementar organização de etapas e relatos.
-- [ ] Implementar teleprompter.
-- [ ] Implementar leitura assistida.
-- [ ] Testar salvamento e recuperação das gravações.
+- [x] Implementar teleprompter com texto completo, setas e rolagem automática pela voz (04/12/2026 — testado com voz gravada; falta teste manual ao vivo).
+- [x] Implementar leitura assistida: destaque amarelo das palavras reconhecidas (04/12/2026).
+- [x] Regravação inteligente não destrutiva com montagem automática (04/12/2026).
+- [x] Testar salvamento e recuperação das gravações de áudio (histórico no projeto, mini-player) (04/12/2026).
+- [ ] Validação manual pelo usuário da gravação na interface real.
 
 ## FASE 4 — INTELIGÊNCIA DE NARRAÇÃO
 
-- [ ] Integrar transcrição.
-- [ ] Acompanhar palavras durante a leitura.
-- [ ] Detectar erros e releituras.
+- [x] Integrar transcrição pós-gravação (Large-v3-Turbo, CUDA float16, processo separado) (04/12/2026).
+- [x] Transcrição em tempo real durante a gravação (04/12/2026; latência ~2–3 s).
+- [x] Acompanhar palavras durante a leitura (04/12/2026).
+- [x] Detectar erros e releituras (04/12/2026 — retomadas, saltos e divergências).
 - [ ] Selecionar melhores tentativas.
 - [ ] Implementar harmonização, quando especificada.
 - [ ] Implementar tratamento de voz.

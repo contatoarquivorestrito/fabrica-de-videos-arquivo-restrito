@@ -1,7 +1,43 @@
 # FABRICA DE VIDEOS — ARQUIVO RESTRITO
 # STATUS OFICIAL DO PROJETO
 
-Atualizado em: 26/11/2026
+Atualizado em: 04/12/2026 (seção 0); demais seções de 26/11/2026.
+
+## 0-B. ATUALIZAÇÃO 04/12/2026 (2ª etapa) — ESTÚDIO INTELIGENTE
+
+Prevalece sobre a seção 0 abaixo.
+
+Implementado e testado automaticamente (falta teste manual do usuário falando ao microfone):
+- Captura contínua do microfone selecionado (Fifine) ao abrir a página Gravação; medidor RMS real; estados: desconectado, selecionado, aguardando sinal, detectando voz, capturando, erro (com causa provável).
+- Gravação WAV 48 kHz mono 16 bits com Pausar/Continuar/Encerrar; encerramento fecha o WAV imediatamente.
+- Reconhecimento em tempo real em processo separado (modelo mantido carregado); latência medida por palavra: mediana ~2,0 s, p90 ~2,7 s.
+- Teleprompter acompanhado pela voz: palavras reconhecidas em amarelo, rolagem automática suave, posição preservada nas pausas, setas ▲/▼ funcionais.
+- Regravação inteligente não destrutiva: retomadas detectadas por sequência de palavras; `audio_*.sessao.json` guarda tomadas e limites; `audio_*.montagem.wav` usa a tomada válida mais recente com crossfade de 20 ms; original nunca é alterado; tomadas de baixa confiança não substituem e são sinalizadas para revisão.
+
+Arquivos por gravação em `04_PROJETOS/<projeto>/gravacoes/`: `audio_*.wav` (original), `.montagem.wav`, `.sessao.json`, `.transcricao.json`, `.transcricao.txt`.
+
+Testes (voz real do usuário injetada no caminho de captura em ritmo de tempo real, pois o teste automático não pode falar ao microfone): 29/29 verificações — Fifine aplicado e entregando PCM real; troca efetiva de dispositivo; medidor proporcional; setas; pausa/retomada; WAV válido; reconhecimento com Itapecerica/Ubirajara; destaque 154/154; rolagem suave; 2 regravações reais detectadas e aplicadas na montagem (127 s de 185 s); interface sem congelar (maior bloqueio 295 ms); processos encerrados ao fechar.
+
+Observação: em 04/12/2026 às 23h o Fifine entregava sinal quase nulo (~-97 dBFS em silêncio, pico -63 dBFS), indício de ganho baixo ou mudo no próprio microfone.
+
+## 0. ATUALIZAÇÃO 04/12/2026 — VOZ, GRAVAÇÃO E TRANSCRIÇÃO
+
+Esta seção prevalece sobre as informações anteriores sobre microfone, gravação e IA.
+
+Implementado e testado automaticamente (ainda sem validação visual manual do usuário):
+- Captura real do microfone na página Gravação (`QAudioSource`), padrão: Microfone (fifine Microphone).
+- Seleção funcional do microfone em “Configurar Microfone”, salva em `config_audio.json` na pasta de dados local do app.
+- Botões Iniciar Gravação, Pausar/Continuar e Encerrar Sessão conectados; medidor de áudio e cronômetro reais.
+- WAV 48 kHz, mono, PCM 16 bits salvo em `04_PROJETOS/<titulo>_<id8>/gravacoes/` (local, ignorado pelo Git); histórico registrado em `recordings` do projeto.
+- Transcrição automática após encerrar, em processo separado (`QProcess`) com o Python de `02_FERRAMENTAS/venv_reconhecimento`: módulo `01_PROGRAMA/reconhecimento/transcrever_audio.py`, Large-v3-Turbo, CUDA, float16, português, hotwords “Itapecerica, Ubirajara”, offline.
+- Painel “Transcrição da Gravação”: texto editável, “Salvar texto no projeto” (.txt + `projetos.json`), “Transcrever novamente”, botão ✎ por gravação.
+- Fechar a janela durante a gravação finaliza o WAV com segurança.
+
+Arquivos: `01_PROGRAMA/servicos_voz.py` (novo), `01_PROGRAMA/reconhecimento/transcrever_audio.py` (novo), `01_PROGRAMA/app.py` (modificado).
+
+Resultados de referência (F0, voz real): Large-v3-Turbo WER 23,4% sem contexto, 20,6% com hotwords, 7 de 8 verificações. Desempenho medido: 185 s de áudio transcritos em 8,6 s (RTX 2050).
+
+Não implementado: transcrição em tempo real, gravação de vídeo da câmera, acompanhamento do teleprompter pela voz.
 
 ## 1. ESTADO ATUAL
 
@@ -148,6 +184,10 @@ Somente arquivos selecionados, revisados e autorizados, como código-fonte, docu
 O `.gitignore` contém regras para excluir ambientes virtuais, segredos, modelos pesados, arquivos compactados e pastas locais específicas. Mesmo com essas regras, revisar sempre `git status` e `git diff --cached --name-only` antes de publicar.
 
 ## 7. PRÓXIMAS ETAPAS PRIORITÁRIAS
+
+Próxima tarefa imediata (04/12/2026): o usuário testar manualmente na interface real a gravação (iniciar, pausar, continuar, encerrar), conferir o WAV em `04_PROJETOS` e a transcrição; depois decidir entre integrar a câmera à gravação ou iniciar o acompanhamento do teleprompter pela voz.
+
+Lista anterior (26/11/2026):
 
 1. Atualizar e publicar esta documentação corrigida.
 2. Executar `app.py` no ambiente local e registrar o resultado.

@@ -1,5 +1,6 @@
 import html
 import json
+import math
 import os
 import random
 import re
@@ -50,6 +51,22 @@ except Exception:
     QMediaDevices = None
     QVideoWidget = None
     MULTIMEDIA_AVAILABLE = False
+
+# Captura real do microfone, reconhecimento em processo separado e
+# acompanhamento da leitura do teleprompter.
+import time
+import servicos_voz
+import alinhamento_leitura
+from PySide6.QtCore import QTimer, QEvent, QPropertyAnimation, QEasingCurve, QAbstractAnimation
+from PySide6.QtGui import QColor, QFont, QTextCursor, QTextCharFormat, QTextBlockFormat
+
+TP_COLORS = {
+    "nao_lida": "#D6DEE6",    # ainda não lida
+    "lida": "#FFD84A",        # reconhecida na leitura (amarelo)
+    "regravando": "#F0A12B",  # trecho sendo regravado
+    "pulada": "#7D8894",      # trecho do roteiro que não foi lido
+}
+MANUAL_SCROLL_HOLD = 6.0  # segundos em que a posição manual é respeitada
 
 
 APP_NAME = "Arquivo Restrito"
@@ -1546,29 +1563,26 @@ class MicrophoneDialog(QDialog):
         self.setMinimumWidth(px(430))
         layout = QVBoxLayout(self)
         info = QLabel(
-            "Selecione o dispositivo que será usado quando a captura de áudio for integrada.\n"
-            "Nesta versão, a seleção é visual e ainda não inicia a gravação do microfone."
+            "Selecione o microfone usado nas gravações.\n"
+            "Formato de gravação: WAV, 48 kHz, mono, PCM 16 bits. A escolha fica salva."
         )
         info.setWordWrap(True)
         info.setObjectName("Muted")
         layout.addWidget(info)
         self.combo = QComboBox()
         self.combo.setObjectName("EditorInput")
-        if MULTIMEDIA_AVAILABLE and QMediaDevices is not None:
-            try:
-                devices = QMediaDevices.audioInputs()
-            except Exception:
-                devices = []
-            if devices:
-                for device in devices:
-                    name = device.description()
-                    self.combo.addItem(name, name)
-            else:
-                self.combo.addItem("Nenhum microfone detectado")
+        devices = servicos_voz.listar_microfones()
+        if devices:
+            for device in devices:
+                name = device.description()
+                self.combo.addItem(name, name)
+        elif servicos_voz.AUDIO_CAPTURE_AVAILABLE:
+            self.combo.addItem("Nenhum microfone detectado")
         else:
             self.combo.addItem("Enumeração de dispositivos indisponível")
-        if selected_name:
-            index = self.combo.findText(selected_name)
+        preferred = servicos_voz.encontrar_microfone(selected_name)
+        if preferred is not None:
+            index = self.combo.findText(preferred.description())
             if index >= 0:
                 self.combo.setCurrentIndex(index)
         layout.addWidget(self.combo)
@@ -1640,6 +1654,47 @@ class RecordingPage(QWidget):
         self.recording_rows_layout = None
         self.player = None
         self.audio_output = None
+        # Captura real: um único motor alimenta medidor, gravação e reconhecimento
+        self.audio_config = servicos_voz.carregar_config_audio(self.store.directory)
+        self.selected_microphone = self.audio_config.get("microphone", "")
+        self.engine = servicos_voz.AudioEngine(self)
+        self.engine.levels.connect(self._store_audio_level)
+        self.engine.state_changed.connect(self._engine_state_changed)
+        self.engine.voice_changed.connect(self._voice_changed)
+        self.engine.time_changed.connect(self._update_recording_time)
+        self.engine.recorded_pcm.connect(self._forward_audio)
+        self.engine.error_occurred.connect(self._engine_error)
+        self.engine.set_device(servicos_voz.encontrar_microfone(self.selected_microphone))
+        if servicos_voz.AUDIO_CAPTURE_AVAILABLE:
+            self.media_devices = QMediaDevices(self)
+            self.media_devices.audioInputsChanged.connect(self._audio_inputs_changed)
+        self.meter_columns = []
+        self._meter_rms = -120.0      # maior nível recebido desde o último quadro
+        self._meter_floor = -60.0
+        self._meter_display = [-120.0, -120.0]
+        self._meter_hold_until = 0.0
+        self._meter_lit = [-1, -1]
+        self.meter_timer = QTimer(self)
+        self.meter_timer.setInterval(40)  # 25 quadros por segundo
+        self.meter_timer.timeout.connect(self._refresh_meter)
+        # Reconhecimento (processo separado, modelo mantido carregado)
+        self.recognizer = servicos_voz.RecognizerClient(self)
+        self.recognizer.state_changed.connect(self._recognizer_state)
+        self.recognizer.words_received.connect(self._words_received)
+        self.recognizer.stream_closed.connect(self._stream_closed)
+        self.recognizer.file_result.connect(self._file_result)
+        self.recognizer.error_occurred.connect(self._recognizer_error)
+        # Teleprompter / acompanhamento da leitura
+        self.tp_tokens = []
+        self.tp_units = []
+        self.tp_states = {}
+        self.tp_current_token = None
+        self.aligners = {}             # índice do relato -> ReadingAligner
+        self.manual_scroll_until = 0.0
+        self.scroll_animation = None
+        # Sessão de gravação
+        self.session = None
+        self.recording_project_id = None
 
         page_layout = QVBoxLayout(self)
         page_layout.setContentsMargins(0, 0, 0, 0)
@@ -1758,17 +1813,25 @@ class RecordingPage(QWidget):
             col_layout = QVBoxLayout(column)
             col_layout.setContentsMargins(0, 0, 0, 0)
             col_layout.setSpacing(px(4))
+            segments = []
             for _ in range(9):
                 segment = QFrame()
                 segment.setObjectName("MeterInactive")
                 segment.setFixedHeight(px(10))
                 col_layout.addWidget(segment)
+                segments.append(segment)
+            self.meter_columns.append(segments)
             meter_layout.addWidget(column, 1)
         audio.panel_layout.addWidget(meter, 1)
         self.audio_status_label = QLabel("●  Sem sinal de áudio")
         self.audio_status_label.setObjectName("Muted")
         self.audio_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.audio_status_label.setWordWrap(True)
         audio.panel_layout.addWidget(self.audio_status_label)
+        self.audio_level_label = QLabel("— dBFS")
+        self.audio_level_label.setObjectName("Muted")
+        self.audio_level_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        audio.panel_layout.addWidget(self.audio_level_label)
         configure_mic = QPushButton("⚙  Configurar Microfone")
         configure_mic.setObjectName("SmallRedButton")
         configure_mic.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1810,12 +1873,12 @@ class RecordingPage(QWidget):
         stages_panel.panel_layout.addLayout(self.stages_layout)
         content_layout.addWidget(stages_panel)
 
-        # TELEPROMPTER E STATUS DE NARRAÇÃO
+        # TELEPROMPTER (elemento principal) + ACOMPANHAMENTO DO TEXTO
         lower = QHBoxLayout()
         lower.setSpacing(px(12))
 
         reading = Panel()
-        reading.setMinimumHeight(px(300))
+        reading.setMinimumHeight(px(640))
         reading_header = QHBoxLayout()
         reading_title = QLabel("▤  Teleprompter — aguardando projeto")
         reading_title.setObjectName("PanelTitle")
@@ -1829,91 +1892,127 @@ class RecordingPage(QWidget):
         self.teleprompter = QTextBrowser()
         self.teleprompter.setObjectName("Teleprompter")
         self.teleprompter.setOpenExternalLinks(False)
-        self.teleprompter.setMinimumHeight(px(205))
+        self.teleprompter.setMinimumHeight(px(560))
         self.teleprompter.setHtml(
             "<div style='color:#AAB5C0;text-align:center;padding:35px;'>"
             "Carregue um projeto para visualizar os relatos aqui."
             "</div>"
         )
+        # Movimentação manual (roda do mouse / barra) suspende a rolagem automática
+        self.teleprompter.viewport().installEventFilter(self)
+        self.teleprompter.verticalScrollBar().actionTriggered.connect(lambda _action: self._manual_scroll_started())
         teleprompter_row = QHBoxLayout()
         teleprompter_row.addWidget(self.teleprompter, 1)
         paragraph_controls = QVBoxLayout()
         paragraph_controls.setSpacing(px(7))
         previous_paragraph = QPushButton("▲")
         previous_paragraph.setObjectName("ArrowButton")
-        previous_paragraph.setToolTip("Parágrafo anterior")
+        previous_paragraph.setToolTip("Rolar o texto para cima (segure para rolar continuamente)")
+        previous_paragraph.setAutoRepeat(True)
+        previous_paragraph.setAutoRepeatDelay(350)
+        previous_paragraph.setAutoRepeatInterval(140)
         previous_paragraph.clicked.connect(lambda: self.move_teleprompter(-1))
         next_paragraph = QPushButton("▼")
         next_paragraph.setObjectName("ArrowButton")
-        next_paragraph.setToolTip("Próximo parágrafo")
+        next_paragraph.setToolTip("Rolar o texto para baixo (segure para rolar continuamente)")
+        next_paragraph.setAutoRepeat(True)
+        next_paragraph.setAutoRepeatDelay(350)
+        next_paragraph.setAutoRepeatInterval(140)
         next_paragraph.clicked.connect(lambda: self.move_teleprompter(1))
+        self.scroll_up_button = previous_paragraph
+        self.scroll_down_button = next_paragraph
         paragraph_controls.addWidget(previous_paragraph)
         paragraph_controls.addWidget(next_paragraph)
         paragraph_controls.addStretch()
         teleprompter_row.addLayout(paragraph_controls)
         reading.panel_layout.addLayout(teleprompter_row, 1)
         self.voice_scroll_label = QLabel(
-            "◌  A rolagem automática será controlada pela voz; navegação manual disponível enquanto a integração é preparada"
+            "◌  Rolagem automática pela voz: ativa durante a gravação. Setas e roda do mouse rolam o texto manualmente."
         )
         self.voice_scroll_label.setObjectName("Muted")
         self.voice_scroll_label.setWordWrap(True)
         reading.panel_layout.addWidget(self.voice_scroll_label)
-        lower.addWidget(reading, 7)
+        lower.addWidget(reading, 1)
+        self.reading_panel = reading
 
         narration = Panel("Acompanhamento do Texto")
-        narration.setMinimumWidth(px(270))
-        narration.setMinimumHeight(px(300))
-        self.narration_indicator = QLabel("●  Aguardando integração de voz")
+        narration.setFixedWidth(px(340))
+        narration.setMinimumHeight(px(640))
+        self.narration_indicator = QLabel("●  Aguardando gravação")
         self.narration_indicator.setObjectName("NarrationWaiting")
         self.narration_indicator.setWordWrap(True)
         narration.panel_layout.addWidget(self.narration_indicator)
-        explanation = QLabel(
-            "O indicador mudará automaticamente conforme a análise da voz estiver conectada."
-        )
-        explanation.setObjectName("Muted")
-        explanation.setWordWrap(True)
-        narration.panel_layout.addWidget(explanation)
-        narration.panel_layout.addSpacing(px(8))
+        self.recognizer_status_label = QLabel("Reconhecimento: inativo")
+        self.recognizer_status_label.setObjectName("Muted")
+        self.recognizer_status_label.setWordWrap(True)
+        narration.panel_layout.addWidget(self.recognizer_status_label)
+        self.reading_progress = QProgressBar()
+        self.reading_progress.setObjectName("PlanningProgress")
+        self.reading_progress.setRange(0, 100)
+        self.reading_progress.setTextVisible(False)
+        narration.panel_layout.addWidget(self.reading_progress)
+        self.reading_progress_label = QLabel("Leitura: 0 de 0 palavras")
+        self.reading_progress_label.setObjectName("Muted")
+        narration.panel_layout.addWidget(self.reading_progress_label)
+        self.heard_label = QLabel("")
+        self.heard_label.setObjectName("Muted")
+        self.heard_label.setWordWrap(True)
+        self.heard_label.setMinimumHeight(px(54))
+        self.heard_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        narration.panel_layout.addWidget(self.heard_label)
+        events_title = QLabel("Ocorrências da sessão")
+        events_title.setObjectName("PanelTitle")
+        narration.panel_layout.addWidget(events_title)
+        self.events_list = QListWidget()
+        self.events_list.setObjectName("ProjectPicker")
+        self.events_list.setWordWrap(True)
+        self.events_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        narration.panel_layout.addWidget(self.events_list, 1)
+        self.review_label = QLabel("")
+        self.review_label.setObjectName("Muted")
+        self.review_label.setWordWrap(True)
+        narration.panel_layout.addWidget(self.review_label)
         self.add_status_legend(narration, "#21D45A", "Prosseguindo normalmente")
         self.add_status_legend(narration, "#F0A12B", "Regravando uma frase")
         self.add_status_legend(narration, "#36A8FF", "Retomando após interrupção")
-        narration.panel_layout.addStretch()
-        lower.addWidget(narration, 3)
+        lower.addWidget(narration)
+        content_layout.addLayout(lower, 8)
 
-        # ÚLTIMAS GRAVAÇÕES
-        latest = Panel("▤  Últimas Gravações")
-        latest.setFixedWidth(px(300))
-        latest.setMinimumHeight(px(300))
-        self.recording_rows_layout = QVBoxLayout()
-        self.recording_rows_layout.setSpacing(px(7))
-        latest.panel_layout.addLayout(self.recording_rows_layout, 1)
-        import_video = QPushButton("＋  Importar vídeo para testar o mini-player")
-        import_video.setObjectName("SecondaryButton")
-        import_video.clicked.connect(self.import_video_for_review)
-        latest.panel_layout.addWidget(import_video)
-        lower.addWidget(latest)
-        content_layout.addLayout(lower, 5)
+        # "Últimas Gravações" e "Transcrição da Gravação" foram removidos da
+        # tela a pedido do usuário. Os dados (WAV, transcrições, sessões e o
+        # histórico 'recordings' do projeto) continuam sendo salvos.
+        self.recording_rows_layout = None
 
         # CONTROLES INFERIORES
         controls = QHBoxLayout()
-        controls.addStretch(8)
+        self.session_status_label = QLabel("")
+        self.session_status_label.setObjectName("Muted")
+        self.session_status_label.setWordWrap(True)
+        controls.addWidget(self.session_status_label, 8)
         start = QPushButton("◉  Iniciar Gravação")
         start.setObjectName("PrimaryButton")
         start.setMinimumHeight(px(58))
-        start.clicked.connect(self.recording_not_connected)
+        start.clicked.connect(self.start_recording)
         pause = QPushButton("Ⅱ  Pausar")
         pause.setObjectName("SecondaryButton")
         pause.setMinimumHeight(px(58))
-        pause.clicked.connect(self.recording_not_connected)
+        pause.clicked.connect(self.toggle_pause_recording)
+        pause.setEnabled(False)
         finish = QPushButton("■  Encerrar Sessão")
         finish.setObjectName("SecondaryButton")
         finish.setMinimumHeight(px(58))
-        finish.clicked.connect(self.recording_not_connected)
+        finish.clicked.connect(self.finish_recording)
+        finish.setEnabled(False)
+        self.start_button = start
+        self.pause_button = pause
+        self.finish_button = finish
         controls.addWidget(start, 6)
         controls.addWidget(pause, 4)
         controls.addWidget(finish, 4)
         content_layout.addLayout(controls)
 
+        self.update_microphone_label()
+        self.meter_timer.start()
         self.refresh_recordings()
         self.refresh_stories()
         self.refresh_stages()
@@ -1930,8 +2029,14 @@ class RecordingPage(QWidget):
         panel.panel_layout.addLayout(row)
 
     def set_project(self, project):
+        same = bool(self.current_project and project and self.current_project.get("id") == project.get("id"))
+        if self.session is not None and not same:
+            return  # durante a sessão o projeto não é trocado
         self.current_project = project
-        self.selected_section_index = 0
+        if not same:
+            self.selected_section_index = 0
+        if self.session is None:
+            self.aligners = {}  # o texto pode ter mudado: o acompanhamento recomeça
         self.visible_paragraph_start = 0
         self.refresh_stories()
         self.refresh_stages()
@@ -1939,6 +2044,9 @@ class RecordingPage(QWidget):
         self.refresh_recordings()
 
     def load_project_dialog(self):
+        if self.session is not None:
+            QMessageBox.information(self, "Gravação em andamento", "Encerre a sessão atual antes de carregar outro projeto.")
+            return
         projects = self.store.all()
         if not projects:
             QMessageBox.information(
@@ -2021,75 +2129,352 @@ class RecordingPage(QWidget):
         sections = self.current_project.get("sections", [])
         if not (0 <= index < len(sections)):
             return
+        changed = index != self.selected_section_index
         self.selected_section_index = index
         self.visible_paragraph_start = 0
         for i, button in enumerate(self.story_buttons):
             button.setChecked(i == index)
+        if self.session is not None and changed and not self.session.get("finalizing"):
+            # trocar de relato durante a sessão: as palavras seguintes são
+            # comparadas com o novo texto (roteamento pelo tempo da gravação)
+            self.session["sections"].append({"indice": index, "inicio": round(self.engine.seconds, 3)})
+            self._log_event(f"Relato alterado para “{sections[index].get('title', 'Relato')}”", "#AAB5C0")
+            self.recognizer.command("config", hotwords=self._hotwords())
         self.refresh_teleprompter()
         self.refresh_stages()
+
+    # ------------------------------------------------------------------
+    # Teleprompter: texto completo, destaque por palavra e rolagem
+    # ------------------------------------------------------------------
+    def _section_reference(self, index):
+        """(seção, texto, tokens, unidades) do relato indicado."""
+        sections = self.current_project.get("sections", []) if self.current_project else []
+        if not sections:
+            return None, "", [], []
+        index = min(max(0, index), len(sections) - 1)
+        section = sections[index]
+        text, tokens, units = alinhamento_leitura.preparar_referencia(split_paragraphs(section_text(section)))
+        return section, text, tokens, units
+
+    def _aligner_for(self, index):
+        if index not in self.aligners:
+            _section, _text, _tokens, units = self._section_reference(index)
+            self.aligners[index] = alinhamento_leitura.ReadingAligner(units)
+        return self.aligners[index]
 
     def refresh_teleprompter(self):
         if not self.current_project:
             return
-        sections = self.current_project.get("sections", [])
-        if not sections:
+        section, text, tokens, units = self._section_reference(self.selected_section_index)
+        self.tp_tokens, self.tp_units, self.tp_states = tokens, units, {}
+        self.tp_current_token = None
+        if section is None:
             self.teleprompter.setPlainText("Este projeto ainda não possui relatos.")
             self.paragraph_counter.setText("Parágrafo 0 de 0")
             return
-        index = min(self.selected_section_index, len(sections) - 1)
-        section = sections[index]
-        paragraphs = split_paragraphs(section_text(section))
         self.reading_title.setText(f"▤  Teleprompter — {section.get('title', 'Relato')}")
-        start = min(self.visible_paragraph_start, max(0, len(paragraphs) - 1))
-        visible = paragraphs[start:start + 2]
-        if visible:
-            self.paragraph_counter.setText(
-                f"{start + 1}–{start + len(visible)} de {len(paragraphs)} parágrafo(s)"
-            )
-        else:
-            self.paragraph_counter.setText("Parágrafo 0 de 0")
-        if not paragraphs:
+        if not tokens:
             self.teleprompter.setHtml(
                 "<div style='color:#AAB5C0;text-align:center;padding:35px;'>"
                 "Este relato ainda não possui texto. Volte ao projeto e adicione os parágrafos."
                 "</div>"
             )
+            self.paragraph_counter.setText("Parágrafo 0 de 0")
+            self._update_reading_progress()
             return
-        blocks = []
-        for paragraph_index, paragraph in enumerate(visible):
-            background = "#3B3018" if paragraph_index == 0 else "#17232D"
-            color = "#FFF3D0" if paragraph_index == 0 else "#D6DEE6"
-            blocks.append(
-                f"<div style='background:{background};color:{color};padding:18px;"
-                f"border-radius:9px;margin:8px 4px;font-size:20px;line-height:1.55;'>"
-                f"{html.escape(paragraph)}</div>"
-            )
-        self.teleprompter.setHtml("<html><body style='background:#0B1219;'>" + "".join(blocks) + "</body></html>")
+
+        document = self.teleprompter.document()
+        document.clear()
+        document.setDocumentMargin(px(26))
+        font = QFont("Segoe UI")
+        font.setPixelSize(px(31))
+        char_format = QTextCharFormat()
+        char_format.setFont(font)
+        char_format.setForeground(QColor(TP_COLORS["nao_lida"]))
+        block_format = QTextBlockFormat()
+        block_format.setLineHeight(150, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+        block_format.setBottomMargin(px(26))
+        cursor = QTextCursor(document)
+        paragraphs = text.split("\n")
+        for position, paragraph in enumerate(paragraphs):
+            fmt = QTextBlockFormat(block_format)
+            if position == len(paragraphs) - 1:
+                fmt.setBottomMargin(px(380))  # permite levar a última linha à altura de leitura
+            if position == 0:
+                cursor.setBlockFormat(fmt)
+                cursor.setBlockCharFormat(char_format)
+            else:
+                cursor.insertBlock(fmt, char_format)
+            cursor.insertText(paragraph, char_format)
         self.teleprompter.verticalScrollBar().setValue(0)
+        self._refresh_highlight(scroll=False)
+        if self.tp_current_token is not None:
+            QTimer.singleShot(0, lambda: self._auto_scroll(force=True))
+
+    def _apply_token_format(self, token_index, state, current):
+        token = self.tp_tokens[token_index]
+        cursor = QTextCursor(self.teleprompter.document())
+        cursor.setPosition(token["inicio"])
+        cursor.setPosition(token["fim"], QTextCursor.MoveMode.KeepAnchor)
+        fmt = QTextCharFormat()
+        fmt.setForeground(QColor(TP_COLORS[state]))
+        fmt.setBackground(QColor("#4A3A12") if current else QColor(0, 0, 0, 0))
+        fmt.setFontUnderline(state == "pulada")
+        cursor.mergeCharFormat(fmt)
+
+    def _refresh_highlight(self, scroll=True):
+        if not self.tp_tokens:
+            return
+        aligner = self.aligners.get(self.selected_section_index)
+        states = aligner.estados_tokens() if aligner else {}
+        current = aligner.token_atual() if (aligner and self.session is not None and aligner.max_cursor > 0) else None
+        if aligner and aligner.cursor >= aligner.n:
+            current = None
+        for index in range(len(self.tp_tokens)):
+            key = (states.get(index, "nao_lida"), index == current)
+            if self.tp_states.get(index, ("nao_lida", False)) != key:
+                self._apply_token_format(index, *key)
+                self.tp_states[index] = key
+        self.tp_current_token = current if current is not None else (
+            aligner.token_de[min(aligner.cursor, aligner.n - 1)] if aligner and aligner.max_cursor > 0 and aligner.n else None)
+        self._update_reading_progress()
+        if scroll:
+            self._auto_scroll()
+
+    def _update_reading_progress(self):
+        aligner = self.aligners.get(self.selected_section_index)
+        total_tokens = len(self.tp_tokens)
+        paragraphs = (self.tp_tokens[-1]["paragrafo"] + 1) if self.tp_tokens else 0
+        if aligner and aligner.n:
+            read, total = aligner.progresso()
+            percent = int(100 * read / total)
+            self.reading_progress.setValue(percent)
+            self.reading_progress_label.setText(f"Leitura: {read} de {total} palavras ({percent}%)")
+        else:
+            self.reading_progress.setValue(0)
+            self.reading_progress_label.setText(f"Leitura: 0 de {total_tokens} palavras")
+        if self.tp_current_token is not None and self.tp_tokens:
+            paragraph = self.tp_tokens[self.tp_current_token]["paragrafo"] + 1
+            self.paragraph_counter.setText(f"Parágrafo {paragraph} de {paragraphs}")
+        else:
+            self.paragraph_counter.setText(f"{paragraphs} parágrafo(s)")
+
+    def _token_document_y(self, token_index):
+        token = self.tp_tokens[token_index]
+        cursor = QTextCursor(self.teleprompter.document())
+        cursor.setPosition(token["inicio"])
+        rect = self.teleprompter.cursorRect(cursor)
+        return rect.top() + self.teleprompter.verticalScrollBar().value(), rect.height()
+
+    def _auto_scroll(self, force=False):
+        """Mantém a palavra atual a ~1/3 da altura do teleprompter."""
+        if self.tp_current_token is None or not self.tp_tokens:
+            return
+        if not force and time.monotonic() < self.manual_scroll_until:
+            return
+        y, line_height = self._token_document_y(self.tp_current_token)
+        bar = self.teleprompter.verticalScrollBar()
+        target = int(max(bar.minimum(), min(bar.maximum(), y - self.teleprompter.viewport().height() * 0.33)))
+        current = self._scroll_target() if self.scroll_animation else bar.value()
+        if not force and abs(target - current) < max(8, line_height * 0.9):
+            return  # mesma linha: não mexe (evita trepidação)
+        self._animate_scroll(target, 520)
+
+    def _scroll_target(self):
+        animation = self.scroll_animation
+        if animation is not None and animation.state() == QAbstractAnimation.State.Running:
+            return int(animation.endValue())
+        return self.teleprompter.verticalScrollBar().value()
+
+    def _animate_scroll(self, target, duration):
+        bar = self.teleprompter.verticalScrollBar()
+        if self.scroll_animation is not None:
+            self.scroll_animation.stop()
+        animation = QPropertyAnimation(bar, b"value", self)
+        animation.setDuration(duration)
+        animation.setStartValue(bar.value())
+        animation.setEndValue(int(target))
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation.start()
+        self.scroll_animation = animation
 
     def move_teleprompter(self, direction):
-        if not self.current_project:
-            return
-        sections = self.current_project.get("sections", [])
-        if not sections:
-            return
-        section = sections[min(self.selected_section_index, len(sections) - 1)]
-        paragraphs = split_paragraphs(section_text(section))
-        if not paragraphs:
-            return
-        self.visible_paragraph_start = max(0, min(
-            len(paragraphs) - 1, self.visible_paragraph_start + direction
-        ))
-        self.refresh_teleprompter()
+        """Setas ▲/▼: rolam o conteúdo (não trocam de parágrafo)."""
+        bar = self.teleprompter.verticalScrollBar()
+        step = max(px(60), int(self.teleprompter.viewport().height() * 0.28))
+        target = max(bar.minimum(), min(bar.maximum(), self._scroll_target() + direction * step))
+        self._manual_scroll_started()
+        self._animate_scroll(target, 220)
+
+    def _manual_scroll_started(self):
+        self.manual_scroll_until = time.monotonic() + MANUAL_SCROLL_HOLD
+        if self.session is not None:
+            self.voice_scroll_label.setText(
+                f"◌  Posição manual respeitada: a rolagem pela voz volta em {int(MANUAL_SCROLL_HOLD)} s.")
+            QTimer.singleShot(int(MANUAL_SCROLL_HOLD * 1000) + 50, self._manual_scroll_expired)
+
+    def _manual_scroll_expired(self):
+        if time.monotonic() >= self.manual_scroll_until and self.session is not None:
+            self.voice_scroll_label.setText("●  Rolagem automática pela voz ativa.")
+            self._auto_scroll()
+
+    def eventFilter(self, watched, event):
+        try:
+            teleprompter = getattr(self, "teleprompter", None)
+            if (event.type() == QEvent.Type.Wheel and teleprompter is not None
+                    and watched is teleprompter.viewport()):
+                self._manual_scroll_started()
+            return super().eventFilter(watched, event)
+        except RuntimeError:
+            return False  # widgets já destruídos ao fechar a janela
+
+    # ------------------------------------------------------------------
+    # Microfone: seleção aplicada à captura, monitor contínuo e medidor
+    # ------------------------------------------------------------------
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.engine.device is None:
+            self.engine.set_device(servicos_voz.encontrar_microfone(self.selected_microphone))
+        self.engine.start_monitor()
+        self.update_microphone_label()
+        if not self.recognizer.running:
+            self.recognizer.start()  # carrega o modelo em segundo plano
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self.session is None:
+            self.engine.stop_monitor()
 
     def configure_microphone(self):
+        if self.session is not None:
+            QMessageBox.information(
+                self, "Gravação em andamento",
+                "Encerre a sessão atual antes de trocar o microfone.")
+            return
         dialog = MicrophoneDialog(self.selected_microphone, self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.selected_microphone = dialog.selected_name()
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        name = dialog.selected_name()
+        device = next((d for d in servicos_voz.listar_microfones() if d.description() == name), None)
+        if device is None:
+            QMessageBox.warning(self, "Microfone indisponível", "O dispositivo escolhido não foi encontrado.")
+            return
+        self.selected_microphone = name
+        self.audio_config["microphone"] = name
+        try:
+            servicos_voz.salvar_config_audio(self.store.directory, self.audio_config)
+        except OSError:
+            servicos_voz.LOG.exception("Salvar config_audio.json")
+        self.engine.set_device(device)          # a captura passa a usar ESTE dispositivo
+        if self.isVisible():
+            self.engine.start_monitor()
+        servicos_voz.LOG.info("Microfone aplicado à captura: %s", name)
+        self.update_microphone_label()
+
+    def update_microphone_label(self):
+        if self.engine.device is None:
+            self.audio_device_label.setText("Nenhum microfone detectado")
+        else:
+            active = "captura ativa" if self.engine.monitoring else "captura parada"
             self.audio_device_label.setText(
-                self.selected_microphone + "\nSeleção salva — captura ainda não conectada"
-            )
-            self.audio_status_label.setText("●  Dispositivo selecionado")
+                f"{self.engine.device_name}\nWAV 48 kHz · mono · 16 bits · {active}")
+        self._engine_state_changed(*self.engine.state)
+
+    def _audio_inputs_changed(self):
+        if self.session is not None:
+            return  # o monitor detecta a perda do dispositivo durante a gravação
+        device = servicos_voz.encontrar_microfone(self.selected_microphone)
+        current = self.engine.device_name
+        new_name = device.description() if device is not None else ""
+        if new_name != current or device is None:
+            servicos_voz.LOG.info("Dispositivos de áudio alterados: %s -> %s", current, new_name)
+            self.engine.set_device(device)
+            if self.isVisible() and device is not None:
+                self.engine.start_monitor()
+            self.update_microphone_label()
+
+    def _engine_state_changed(self, code, text):
+        if not hasattr(self, "audio_status_label"):
+            return  # sinal emitido durante a construção da página
+        colors = {
+            "desconectado": "#FF6B73", "selecionado": "#AAB5C0", "aguardando": "#AAB5C0",
+            "voz": "#21D45A", "capturando": "#FF4B55", "erro": "#FF6B73",
+        }
+        if code == "capturando" and self.session is not None:
+            self._update_recording_time(self.engine.seconds)
+            return
+        prefix = {"voz": "●  ", "erro": "⚠  ", "desconectado": "⚠  "}.get(code, "●  ")
+        self.audio_status_label.setText(prefix + text)
+        self.audio_status_label.setToolTip(text)
+        self.audio_status_label.setStyleSheet(f"color:{colors.get(code, '#AAB5C0')};font-weight:bold;")
+
+    def _voice_changed(self, active):
+        if self.session is not None and not self.session.get("finalizing"):
+            self._update_recording_time(self.engine.seconds)
+
+    def _update_recording_time(self, seconds):
+        if self.session is None or self.session.get("finalizing"):
+            return
+        elapsed = servicos_voz.formatar_tempo(seconds)
+        if self.engine.paused:
+            self.audio_status_label.setText(f"Ⅱ  PAUSADO  {elapsed}")
+            self.audio_status_label.setStyleSheet("color:#F0A12B;font-weight:bold;")
+        else:
+            voice = "voz detectada" if self.engine.voice else "silêncio"
+            self.audio_status_label.setText(f"●  CAPTURANDO  {elapsed}\n{voice}")
+            self.audio_status_label.setStyleSheet("color:#FF4B55;font-weight:bold;")
+
+    def _store_audio_level(self, rms_db, floor_db):
+        self._meter_rms = max(self._meter_rms, rms_db)
+        self._meter_floor = floor_db
+
+    def _refresh_meter(self):
+        """25 quadros/s. Coluna esquerda: nível RMS (ataque imediato, queda
+        suave). Coluna direita: pico retido por 0,8 s. Escala relativa ao
+        ruído de fundo medido, para o silêncio ficar praticamente apagado."""
+        level, self._meter_rms = self._meter_rms, -120.0
+        now = time.monotonic()
+        rms_display = level if level > self._meter_display[0] else max(level, self._meter_display[0] - 1.0)
+        hold = self._meter_display[1]
+        if level >= hold:
+            hold = level
+            self._meter_hold_until = now + 0.8
+        elif now > self._meter_hold_until:
+            hold = max(level, hold - 0.6)
+        self._meter_display = [rms_display, hold]
+        # escala: do ruído de fundo medido (+6 dB) até -12 dBFS; funciona
+        # também com o ganho do microfone baixo (piso perto de -90 dBFS)
+        low = min(-40.0, max(-78.0, self._meter_floor + 6.0))
+        high = -12.0
+        self._recent_peak = max(level, getattr(self, "_recent_peak", -120.0) - 0.15)
+        for column_index, value in enumerate(self._meter_display):
+            lit = int(round(9 * max(0.0, min(1.0, (value - low) / (high - low)))))
+            if lit == self._meter_lit[column_index] or column_index >= len(self.meter_columns):
+                continue
+            self._meter_lit[column_index] = lit
+            column = self.meter_columns[column_index]
+            for position, segment in enumerate(column):
+                from_bottom = len(column) - 1 - position
+                if from_bottom >= lit:
+                    name = "MeterInactive"
+                elif from_bottom >= 8:
+                    name = "MeterRed"
+                elif from_bottom >= 6:
+                    name = "MeterYellow"
+                else:
+                    name = "MeterGreen"
+                if segment.objectName() != name:
+                    segment.setObjectName(name)
+                    segment.style().unpolish(segment)
+                    segment.style().polish(segment)
+        if self.engine.monitoring:
+            shown = rms_display if rms_display > -100 else None
+            text = f"{shown:.0f} dBFS  ·  ruído {self._meter_floor:.0f}" if shown is not None else "sem dados"
+            if self.engine.voice and self._recent_peak < -45.0:
+                text += "\nsinal baixo: aumente o ganho do Fifine"
+            self.audio_level_label.setText(text)
+        else:
+            self.audio_level_label.setText("captura parada")
 
     def refresh_recordings(self):
         if self.recording_rows_layout is None:
@@ -2102,7 +2487,7 @@ class RecordingPage(QWidget):
             empty.setWordWrap(True)
             self.recording_rows_layout.addWidget(empty)
         else:
-            for recording in recordings:
+            for recording in recordings[:8]:
                 row = QFrame()
                 row.setObjectName("RecordingRow")
                 row_layout = QHBoxLayout(row)
@@ -2117,7 +2502,17 @@ class RecordingPage(QWidget):
                 label.setWordWrap(True)
                 row_layout.addWidget(play)
                 row_layout.addWidget(label, 1)
+                if recording.get("type") == "audio":
+                    play.setToolTip("Ouvir gravação")
+                    status = recording.get("transcription_status", "")
+                    if status:
+                        label.setText(f"{recording.get('name', 'Áudio')}\n{status}")
                 self.recording_rows_layout.addWidget(row)
+            if len(recordings) > 8:
+                older = QLabel(f"+ {len(recordings) - 8} gravação(ões) anterior(es) no histórico do projeto")
+                older.setObjectName("Muted")
+                older.setWordWrap(True)
+                self.recording_rows_layout.addWidget(older)
         self.recording_rows_layout.addStretch()
 
     def import_video_for_review(self):
@@ -2221,17 +2616,467 @@ class RecordingPage(QWidget):
         self.camera_status.style().polish(self.camera_status)
         self.back_to_camera_button.setVisible(False)
 
-    def recording_not_connected(self):
-        if not self.current_project:
-            QMessageBox.information(self, "Nenhum projeto", "Carregue um projeto antes de iniciar uma sessão.")
-            return
-        QMessageBox.information(
-            self,
-            "Gravação ainda não integrada",
-            "A interface está preparada, mas a captura real da câmera e do microfone ainda não foi implementada.\n\n"
-            "O mini-player já pode ser testado importando um vídeo local em Últimas Gravações.",
-        )
+    # ------------------------------------------------------------------
+    # Sessão de gravação: captura + reconhecimento + acompanhamento
+    # ------------------------------------------------------------------
+    def _hotwords(self):
+        sections = (self.current_project or {}).get("sections", [])
+        section = sections[self.selected_section_index] if 0 <= self.selected_section_index < len(sections) else None
+        words = alinhamento_leitura.extrair_hotwords(self.current_project, section)
+        return words or "Itapecerica, Ubirajara"
 
+    def _set_narration(self, text, color):
+        styles = {
+            "verde": ("#10331F", "#21D45A", "#C8F5D6"),
+            "laranja": ("#3A2A0C", "#F0A12B", "#FFE2B0"),
+            "azul": ("#0E2A40", "#36A8FF", "#CBE8FF"),
+            "cinza": ("#202A34", "#44515E", "#D4DCE4"),
+            "vermelho": ("#3A1216", "#E5222D", "#FFC2C5"),
+        }
+        background, border, foreground = styles[color]
+        self.narration_indicator.setText("●  " + text)
+        self.narration_indicator.setStyleSheet(
+            f"background-color:{background};color:{foreground};border:1px solid {border};"
+            f"border-radius:8px;padding:12px;font-weight:bold;")
+
+    def _log_event(self, text, color="#D4DCE4"):
+        stamp = servicos_voz.formatar_tempo(self.engine.seconds) if self.session else datetime.now().strftime("%H:%M")
+        item = QListWidgetItem(f"{stamp}  {text}")
+        item.setForeground(QColor(color))
+        self.events_list.insertItem(0, item)
+        if self.session is not None:
+            self.session["ocorrencias"].append({"tempo": round(self.engine.seconds, 2), "texto": text})
+
+    def _recognizer_state(self, code, text):
+        prefix = {"carregando": "⏳", "pronto": "●", "erro": "⚠", "parado": "○"}.get(code, "●")
+        self.recognizer_status_label.setText(f"{prefix}  Reconhecimento: {text}")
+
+    def _recognizer_error(self, text, fatal):
+        servicos_voz.LOG.error("Reconhecimento (%s): %s", "fatal" if fatal else "recuperável", text)
+        if self.session is not None:
+            self._log_event(f"Erro no reconhecimento: {text[:120]}", "#FF6B73")
+            if fatal:
+                self._set_narration("Reconhecimento interrompido — o áudio continua sendo gravado", "vermelho")
+                if self.session.get("finalizing"):
+                    self._finalize_session(None)
+
+    def start_recording(self):
+        if self.session is not None:
+            return
+        if not servicos_voz.AUDIO_CAPTURE_AVAILABLE:
+            QMessageBox.warning(self, "Captura indisponível", "O módulo Qt Multimedia não está disponível nesta instalação do PySide6.")
+            return
+        if self.engine.device is None:
+            QMessageBox.warning(self, "Sem microfone", "Nenhum microfone foi encontrado. Conecte o microfone e tente novamente.")
+            return
+        if not self.current_project:
+            answer = QMessageBox.question(
+                self,
+                "Nenhum projeto carregado",
+                "Nenhum projeto está carregado, então não haverá acompanhamento do texto.\n\n"
+                "Deseja gravar mesmo assim? O áudio será salvo em 04_PROJETOS\\_sem_projeto.",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            path = servicos_voz.novo_caminho_gravacao(self.current_project)
+            self.engine.start_recording(path)
+        except (RuntimeError, OSError) as error:
+            servicos_voz.LOG.error("Falha ao iniciar gravação: %s", error)
+            QMessageBox.critical(self, "Não foi possível gravar", str(error))
+            return
+        self.recording_project_id = self.current_project.get("id") if self.current_project else None
+        self.session = {
+            "id": str(uuid.uuid4()),
+            "path": str(path),
+            "project_id": self.recording_project_id,
+            "started_at": datetime.now(),
+            "sections": [{"indice": self.selected_section_index, "inicio": 0.0}],
+            "pausas": [],
+            "palavras": [],
+            "ocorrencias": [],
+            "finalizing": False,
+        }
+        # nova gravação = nova linha do tempo: novo acompanhamento
+        self.aligners = {}
+        if self.current_project:
+            self._aligner_for(self.selected_section_index)
+        self.tp_states = {}
+        self.refresh_teleprompter()
+        self.events_list.clear()
+        self.review_label.setText("")
+        self.heard_label.setText("")
+        if not self.recognizer.running:
+            self.recognizer.start()
+        self.recognizer.command("config", hotwords=self._hotwords())
+        self.recognizer.command("iniciar")
+        self.manual_scroll_until = 0.0
+        self.voice_scroll_label.setText("●  Rolagem automática pela voz ativa.")
+        self._set_narration("Ouvindo — comece a ler", "verde")
+        QTimer.singleShot(0, self._show_reading_area)
+        self._log_event("Gravação iniciada", "#21D45A")
+        self._set_recording_ui("gravando")
+
+    def toggle_pause_recording(self):
+        if self.session is None or self.session.get("finalizing") or not self.engine.recording:
+            return
+        aligner = self.aligners.get(self.selected_section_index)
+        if self.engine.paused:
+            self.engine.resume()
+            moment = self.engine.seconds
+            self.session["pausas"][-1]["fim"] = round(moment, 3)
+            self.recognizer.command("retomar")
+            for item in self.aligners.values():
+                item.marcar_retomada(moment)
+            self._set_narration("Retomando após interrupção", "azul")
+            self._log_event("Gravação retomada — continuando do ponto da leitura", "#36A8FF")
+            self.voice_scroll_label.setText("●  Rolagem automática pela voz ativa.")
+            self._set_recording_ui("gravando")
+            if aligner is not None:
+                self._auto_scroll(force=True)
+        else:
+            self.engine.pause()
+            moment = self.engine.seconds
+            self.session["pausas"].append({"inicio": round(moment, 3), "fim": None})
+            self.recognizer.command("pausa")  # confirma as palavras já ditas
+            for item in self.aligners.values():
+                item.marcar_pausa(moment)
+            self._set_narration("Pausado — posição da leitura preservada", "cinza")
+            self._log_event("Gravação pausada", "#F0A12B")
+            self.voice_scroll_label.setText("Ⅱ  Acompanhamento suspenso durante a pausa.")
+            self._set_recording_ui("pausado")
+
+    def _forward_audio(self, pcm):
+        if self.session is not None and not self.session.get("finalizing"):
+            self.recognizer.send_audio(pcm)
+
+    def _section_at(self, moment):
+        index = self.session["sections"][0]["indice"]
+        for mark in self.session["sections"]:
+            if mark["inicio"] <= moment + 0.05:
+                index = mark["indice"]
+        return index
+
+    def _words_received(self, words, provisional, final):
+        if self.session is None:
+            return
+        self.session["palavras"].extend(words)
+        if self.current_project:
+            groups = {}
+            for word in words:
+                groups.setdefault(self._section_at(word.get("s", 0.0)), []).append(word)
+            if final:
+                groups.setdefault(self.selected_section_index, [])
+            for section_index, group in groups.items():
+                aligner = self._aligner_for(section_index)
+                for event in aligner.alimentar(group, final=final):
+                    self._show_alignment_event(section_index, aligner, event)
+        recent = " ".join(w.get("w", "") for w in self.session["palavras"][-12:])
+        heard = html.escape(recent)
+        if provisional:
+            heard += f" <i style='color:#7F8C99'>{html.escape(provisional)}</i>"
+        self.heard_label.setText(f"<b>Ouvindo:</b> {heard}" if heard else "")
+        if (words and not self.engine.paused and "Retomando" in self.narration_indicator.text()):
+            self._set_narration("Prosseguindo normalmente", "verde")
+        elif words and not self.engine.paused and "comece a ler" in self.narration_indicator.text():
+            self._set_narration("Prosseguindo normalmente", "verde")
+        self._refresh_highlight()
+
+    def _show_alignment_event(self, section_index, aligner, event):
+        _section, _text, tokens, _units = self._section_reference(section_index)
+        unit = min(event.get("unidade", 0), max(0, aligner.n - 1))
+        word = tokens[aligner.token_de[unit]]["texto"] if aligner.n else ""
+        kind = event["tipo"]
+        if kind == "regravacao":
+            self._set_narration("Regravando uma frase", "laranja")
+            self._log_event(f"Nova tomada: voltou para “{word}…”", "#F0A12B")
+        elif kind == "regravacao_concluida":
+            self._set_narration("Prosseguindo normalmente", "verde")
+            self._log_event("Nova tomada concluída — substituirá a anterior na montagem", "#21D45A")
+        elif kind == "regravacao_incompleta":
+            self._log_event("Tomada interrompida antes de concluir o trecho", "#F0A12B")
+        elif kind == "divergencia":
+            self._log_event(f"Possível erro ou improviso perto de “{word}”", "#F0A12B")
+        elif kind == "salto":
+            self._log_event(f"Trecho pulado — leitura seguiu em “{word}”", "#36A8FF")
+        elif kind == "inicio_leitura":
+            self._log_event(f"Leitura iniciada em “{word}”", "#21D45A")
+
+    def finish_recording(self, transcribe=True):
+        """Encerrar Sessão: fecha o WAV na hora (sem perda) e finaliza o
+        reconhecimento pendente de forma assíncrona."""
+        if self.session is None or self.session.get("finalizing"):
+            return None
+        info = self.engine.stop_recording()
+        session = self.session
+        session["finalizing"] = True
+        session["duration"] = info["seconds"] if info else 0.0
+        session["device"] = info["device"] if info else self.engine.device_name
+        if session["pausas"] and session["pausas"][-1]["fim"] is None:
+            session["pausas"][-1]["fim"] = round(session["duration"], 3)
+        seconds = session["duration"]
+        session["recording_id"] = str(uuid.uuid4())
+        recording = {
+            "id": session["recording_id"],
+            "type": "audio",
+            "name": f"🎙 Áudio {session['started_at'].strftime('%d/%m/%Y %H:%M')} — {servicos_voz.formatar_tempo(seconds)}",
+            "path": session["path"],
+            "added_at": now_text(),
+            "duration_s": round(seconds, 2),
+            "device": session["device"],
+            "format": "WAV 48 kHz mono PCM 16 bits",
+            "transcription_status": "Finalizando reconhecimento",
+            "transcript": "",
+        }
+        if session["project_id"]:
+            self._project_update(
+                session["project_id"],
+                lambda project: project.setdefault("recordings", []).insert(0, recording),
+            )
+        self._set_recording_ui("finalizando")
+        self._set_narration("Finalizando reconhecimento…", "cinza")
+        self._log_event(f"Sessão encerrada — áudio salvo ({servicos_voz.formatar_tempo(seconds)})", "#D4DCE4")
+        self.session_status_label.setText(f"Áudio salvo: {session['path']}")
+        if seconds < 0.5:
+            self._finalize_session(None, note="Gravação vazia")
+            return recording
+        if transcribe and self.recognizer.running:
+            self.recognizer.command("encerrar", id=session["id"])
+            sid = session["id"]
+            QTimer.singleShot(90000, lambda: self._finalize_timeout(sid))
+        else:
+            self._finalize_session(None)
+        return recording
+
+    def _finalize_timeout(self, sid):
+        if self.session is not None and self.session["id"] == sid and self.session.get("finalizing"):
+            servicos_voz.LOG.warning("Tempo esgotado ao finalizar o reconhecimento da sessão %s", sid)
+            self._finalize_session(None, note="Tempo esgotado no reconhecimento final")
+
+    def _stream_closed(self, sid):
+        session = self.session
+        if session is None or session["id"] != sid:
+            return
+        for aligner in self.aligners.values():
+            for event in aligner.finalizar():
+                pass
+        self._refresh_highlight(scroll=False)
+        self._set_narration("Revisando a gravação completa…", "cinza")
+        # passagem final sobre o arquivo inteiro (mais contexto = mais precisão)
+        self.recognizer.command("arquivo", id=sid, caminho=session["path"])
+
+    def _file_result(self, message):
+        session = self.session
+        if session is None or str(message.get("id")) != session["id"]:
+            return
+        if message.get("erro"):
+            servicos_voz.LOG.error("Passagem final falhou: %s", message["erro"])
+            self._finalize_session(None, note="Passagem final falhou; usado o reconhecimento em tempo real")
+        else:
+            self._finalize_session(message)
+
+    def _offline_alignment(self, words):
+        """Alinha as palavras finais com o texto de cada relato lido."""
+        session = self.session
+        aligners = {}
+        resume_times = sorted(p["fim"] for p in session["pausas"] if p.get("fim") is not None)
+        if not self.current_project or session["project_id"] != self.current_project.get("id"):
+            return aligners
+        for index in dict.fromkeys(mark["indice"] for mark in session["sections"]):
+            _section, _text, _tokens, units = self._section_reference(index)
+            aligners[index] = alinhamento_leitura.ReadingAligner(units)
+        pending_resumes = list(resume_times)
+        for word in words:
+            while pending_resumes and word.get("s", 0.0) >= pending_resumes[0]:
+                moment = pending_resumes.pop(0)
+                for aligner in aligners.values():
+                    aligner.marcar_retomada(moment)
+            aligners[self._section_at(word.get("s", 0.0))].alimentar([word])
+        for aligner in aligners.values():
+            aligner.finalizar()
+        return aligners
+
+    def _finalize_session(self, file_message, note=""):
+        session = self.session
+        if session is None:
+            return
+        path = Path(session["path"])
+        duration = session.get("duration", 0.0)
+        final_words = (file_message or {}).get("palavras") or session["palavras"]
+        source = "passagem final (arquivo completo)" if file_message and file_message.get("palavras") is not None \
+            else "reconhecimento em tempo real"
+        text = " ".join(w.get("w", "") for w in final_words).strip()
+        result = {"montagem": None, "revisao": [], "tomadas": 0, "regravacoes": 0}
+        sections_data = []
+        try:
+            aligners = self._offline_alignment(final_words) if final_words else {}
+            all_segments = []
+            for index, aligner in aligners.items():
+                section, _text, tokens, _units = self._section_reference(index)
+                composition = alinhamento_leitura.compor_montagem(aligner, duration)
+                for segment in composition["segmentos"]:
+                    segment["relato"] = index
+                all_segments.extend(composition["segmentos"])
+                retakes = sum(1 for t in aligner.tomadas if t["tipo"] == "regravacao")
+                result["tomadas"] += len(aligner.tomadas)
+                result["regravacoes"] += retakes
+                for item in composition["revisao"]:
+                    unit = min(item.get("unidade", 0), max(0, aligner.n - 1))
+                    item["palavra"] = tokens[aligner.token_de[unit]]["texto"] if aligner.n else ""
+                    item["relato"] = section.get("title", "") if section else ""
+                    result["revisao"].append(item)
+                sections_data.append({
+                    "indice": index,
+                    "titulo": section.get("title", "") if section else "",
+                    "alinhamento": aligner.exportar(),
+                    "composicao": composition,
+                    "progresso": aligner.progresso(),
+                })
+            if all_segments:
+                montage = servicos_voz.caminho_montagem_wav(path)
+                montage_seconds = servicos_voz.renderizar_montagem(path, all_segments, montage)
+                result["montagem"] = str(montage)
+                result["montagem_s"] = round(montage_seconds, 2)
+        except Exception:
+            servicos_voz.LOG.exception("Falha ao compor a montagem da sessão %s", session["id"])
+            note = (note + "; " if note else "") + "falha ao compor a montagem (ver log)"
+
+        session_file = servicos_voz.caminho_sessao_json(path)
+        transcript_json = servicos_voz.caminho_transcricao_json(path)
+        transcript_txt = servicos_voz.caminho_transcricao_txt(path)
+        try:
+            servicos_voz.gravar_json(session_file, {
+                "versao": 1,
+                "id": session["id"],
+                "arquivo_original": str(path),
+                "arquivo_original_preservado": True,
+                "montagem": result["montagem"],
+                "duracao_s": round(duration, 3),
+                "iniciada_em": session["started_at"].isoformat(timespec="seconds"),
+                "projeto_id": session["project_id"],
+                "dispositivo": session.get("device", ""),
+                "pausas": session["pausas"],
+                "relatos_lidos": session["sections"],
+                "fonte_palavras": source,
+                "observacao": note,
+                "reconhecimento": self.recognizer.info,
+                "palavras_tempo_real": session["palavras"],
+                "palavras_finais": final_words,
+                "relatos": sections_data,
+                "revisao": result["revisao"],
+                "ocorrencias": session["ocorrencias"],
+            })
+            servicos_voz.gravar_json(transcript_json, {
+                "arquivo_audio": str(path),
+                "gerado_em": datetime.now().isoformat(timespec="seconds"),
+                "fonte": source,
+                "texto": text,
+                "palavras": final_words,
+                "parametros": (file_message or {}).get("parametros", {}),
+            })
+            transcript_txt.write_text(text + "\n", encoding="utf-8")
+        except OSError:
+            servicos_voz.LOG.exception("Falha ao salvar os dados da sessão %s", session["id"])
+
+        status = "Sessão concluída" if not note else f"Sessão concluída ({note})"
+        self._update_recording_entry(
+            session["project_id"], session.get("recording_id"),
+            transcription_status=status, transcript=text,
+            transcript_json=str(transcript_json), transcript_txt=str(transcript_txt),
+            transcript_saved_at=now_text(), session_json=str(session_file),
+            montage_path=result["montagem"] or "", takes=result["tomadas"],
+            retakes=result["regravacoes"], review_items=len(result["revisao"]),
+        )
+        servicos_voz.LOG.info("Sessão %s finalizada: %s palavras, %s regravações, revisão %s, %s",
+                              session["id"], len(final_words), result["regravacoes"], len(result["revisao"]), note)
+        if result["revisao"]:
+            listed = "; ".join(
+                f"{'tomada não aplicada' if r['tipo'] == 'regravacao_nao_aplicada' else 'trecho não lido'} em “{r['palavra']}”"
+                for r in result["revisao"][:4])
+            self.review_label.setText(f"⚠  Para revisar ({len(result['revisao'])}): {listed}")
+        else:
+            self.review_label.setText("✓  Nada pendente de revisão.")
+        self._log_event(
+            f"Sessão salva: {result['regravacoes']} regravação(ões) aplicada(s) na montagem"
+            if result["montagem"] else "Sessão salva (sem montagem: nenhum trecho do roteiro reconhecido)",
+            "#21D45A")
+        self.session_status_label.setText(
+            f"Original preservado: {path.name}" + (f"  ·  Montagem: {Path(result['montagem']).name}" if result["montagem"] else ""))
+        self._set_narration("Sessão salva", "verde")
+        self.session = None
+        self.recording_project_id = None
+        self._set_recording_ui("parado")
+        self.voice_scroll_label.setText(
+            "◌  Rolagem automática pela voz: ativa durante a gravação. Setas e roda do mouse rolam o texto manualmente.")
+        self._refresh_highlight(scroll=False)
+
+    def _show_reading_area(self):
+        """Durante a gravação, leva teleprompter e controles para a área visível."""
+        page_bar = self.scroll.verticalScrollBar()
+        target = max(page_bar.minimum(), min(page_bar.maximum(), self.reading_panel.y() - px(8)))
+        animation = QPropertyAnimation(page_bar, b"value", self)
+        animation.setDuration(450)
+        animation.setStartValue(page_bar.value())
+        animation.setEndValue(int(target))
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation.start()
+        self._page_scroll_animation = animation
+
+    def _set_recording_ui(self, state):
+        active = state in ("gravando", "pausado")
+        self.start_button.setEnabled(state == "parado")
+        self.pause_button.setEnabled(active)
+        self.finish_button.setEnabled(active)
+        self.pause_button.setText("▶  Continuar" if state == "pausado" else "Ⅱ  Pausar")
+        if state == "finalizando":
+            self.start_button.setText("⏳  Finalizando…")
+        else:
+            self.start_button.setText("◉  Iniciar Gravação")
+        if active:
+            self._update_recording_time(self.engine.seconds)
+        else:
+            self._engine_state_changed(*self.engine.state)
+        self.update_microphone_label() if state == "parado" else None
+
+    def _engine_error(self, message):
+        if self.session is not None and not self.session.get("finalizing"):
+            self._log_event("Problema no microfone — sessão encerrada para preservar o áudio", "#FF6B73")
+            self.finish_recording()
+        QMessageBox.warning(self, "Problema no microfone", message)
+
+    def _project_update(self, project_id, mutate):
+        """Relê o projeto do disco, aplica a alteração e salva (preserva o restante)."""
+        if not project_id:
+            return None
+        project = self.store.get(project_id)
+        if not project:
+            return None
+        mutate(project)
+        project["updated_at"] = now_text()
+        saved = self.store.save(project)
+        if self.current_project and self.current_project.get("id") == project_id:
+            self.current_project["recordings"] = saved.get("recordings", [])
+            self.current_project["updated_at"] = saved.get("updated_at")
+            self.refresh_recordings()
+        return saved
+
+    def _update_recording_entry(self, project_id, recording_id, **fields):
+        def mutate(project):
+            for item in project.get("recordings", []):
+                if item.get("id") == recording_id:
+                    item.update(fields)
+        self._project_update(project_id, mutate)
+
+    def shutdown(self):
+        """Ao fechar a janela: finaliza o WAV, salva a sessão e encerra os processos."""
+        if self.session is not None:
+            if not self.session.get("finalizing"):
+                self.finish_recording(transcribe=False)
+            if self.session is not None:
+                self._finalize_session(None, note="Aplicativo fechado durante a finalização")
+        self.meter_timer.stop()
+        self.engine.shutdown()
+        self.recognizer.stop()
 
 class PlaceholderPage(QWidget):
     def __init__(self, name, description):
@@ -2319,13 +3164,18 @@ class MainWindow(QMainWindow):
         footer_layout.setContentsMargins(px(18), 0, px(18), 0)
         dot = QLabel("●")
         dot.setObjectName("StatusDot")
-        status = QLabel("Projetos e prompts salvos localmente  |  IA, câmera e gravação real ainda não conectadas")
+        status = QLabel("Projetos e prompts salvos localmente  |  Microfone, reconhecimento e teleprompter inteligente ativos  |  Câmera ainda não conectada")
         status.setObjectName("StatusLabel")
         footer_layout.addWidget(dot)
         footer_layout.addWidget(status)
         footer_layout.addStretch()
         root_layout.addWidget(footer)
         self.show_home()
+
+    def closeEvent(self, event):
+        # Finaliza com segurança uma gravação em andamento antes de fechar.
+        self.recording_page.shutdown()
+        super().closeEvent(event)
 
     def add_page(self, name, icon, page):
         index = self.pages.addWidget(page)
@@ -2423,6 +3273,9 @@ QLabel { background-color: transparent; color: #E8E9EC; }
 #PreviewIcon { color: #687786; font-size: 42px; }
 #PreviewText { color: #8A96A3; font-size: 17px; font-weight: bold; }
 #MeterInactive { background-color: #26333C; border: 1px solid #34424D; border-radius: 2px; }
+#MeterGreen { background-color: #21D45A; border: 1px solid #1AA847; border-radius: 2px; }
+#MeterYellow { background-color: #F0A12B; border: 1px solid #C47F17; border-radius: 2px; }
+#MeterRed { background-color: #E5222D; border: 1px solid #B0141D; border-radius: 2px; }
 #StorySelectButton {
     text-align: left; background-color: #17212B; border: 1px solid #263440;
     border-radius: 8px; color: #F1F3F5;
@@ -2457,6 +3310,8 @@ QLabel { background-color: transparent; color: #E8E9EC; }
     border-radius: 9px; padding: 9px 13px; font-weight: bold;
 }
 #SecondaryButton:hover { background-color: #273544; }
+#PrimaryButton:disabled { background-color: #3A1B1E; color: #8E7376; border-color: #3A1B1E; }
+#SecondaryButton:disabled { background-color: #141C24; color: #5D6874; }
 #DangerButton { color: #FFB9BA; border-color: #74343A; }
 #Footer { background-color: #101820; border-top: 1px solid #303A45; }
 #StatusDot { color: #24D653; font-size: 15px; }
