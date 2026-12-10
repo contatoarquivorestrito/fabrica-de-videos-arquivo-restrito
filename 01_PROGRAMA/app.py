@@ -65,6 +65,24 @@ import tempfile
 from PySide6.QtCore import QTimer, QEvent, QPropertyAnimation, QEasingCurve, QAbstractAnimation, QPoint
 from PySide6.QtGui import QColor, QFont, QTextCursor, QTextCharFormat, QTextBlockFormat, QPainter, QPen
 
+# Central de IA (criação de conteúdo). Opcional: se o pacote falhar ao carregar,
+# o programa e o Estúdio Inteligente continuam funcionando sem a IA.
+try:
+    from ia import interface as ia_interface, eventos as ia_eventos, roteirista as ia_roteirista
+    from ia.servico_qt import ServicoIA
+    IA_DISPONIVEL = True
+except Exception as _erro_ia:  # noqa: BLE001
+    IA_DISPONIVEL = False
+    IA_ERRO = str(_erro_ia)
+
+from refino_ui import IconButton as QPushButton, SmoothScroll, CurrentStack, heading_icon, icon as ui_icon, label_icon, metric, styles as refinement_styles
+from PySide6.QtGui import QDrag, QCursor
+from PySide6.QtCore import QMimeData
+import projetos_refino2 as pr2
+import refino_dados as rd
+from PySide6.QtCore import QSettings, QSize
+from PySide6.QtWidgets import QSpinBox, QFormLayout, QLayout
+
 TP_COLORS = {
     "nao_lida": "#D6DEE6",    # ainda não lida
     "lida": "#FFF59D",        # reconhecida na leitura (amarelo-claro cinematográfico)
@@ -130,6 +148,16 @@ def split_paragraphs(text):
     return [part.strip() for part in re.split(r"\n\s*\n", text or "") if part.strip()]
 
 
+CATEGORIAS_EPISODIO = ("Histórias de Terror", "Relatos de Terror", "Compilados do Mês")
+def titulo_projeto(p):
+    return (p.get("title") or p.get("theme") or "Projeto Sem Título") + (f" [VOLUME {p['volume']}]" if p.get('volume') else "") + (f" [EP. {p['episode_number']}]" if p.get('episode_number') else "")
+
+def numeric_meta(value):
+    value=str(value or '').strip()
+    if not value: return None
+    if not value.isdecimal() or not 0<int(value)<=999999: raise ValueError('Informe um número inteiro entre 1 e 999999.')
+    return int(value)
+
 class ProjectStore:
     """Armazena episódios/projetos localmente, fora da pasta publicada no GitHub."""
 
@@ -148,7 +176,7 @@ class ProjectStore:
         section.setdefault("id", str(uuid.uuid4()))
         section.setdefault("title", f"Relato {index}")
         # Migração segura: o texto antigo passa para o campo Resumo, sem perda.
-        if not any(section.get(key) for key in ("summary", "terror", "ending")):
+        if not any(section.get(key) for key in ("summary", "terror", "ending", "narrative")):
             section["summary"] = section.get("text", "")
         section.setdefault("summary", "")
         section.setdefault("terror", "")
@@ -162,6 +190,11 @@ class ProjectStore:
         section.setdefault("harmony_status", "Aguardando verificação de harmonia")
         section.setdefault("versions", [])
         section.setdefault("saved_at", "")
+        # Central de IA: história completa (narração) e metadados de geração
+        section.setdefault("narrative", "")
+        section.setdefault("characters", [])
+        section.setdefault("ia_meta", {})
+        section.setdefault("ia_geracoes", [])
         section["text"] = section_text(section)
         return section
 
@@ -171,8 +204,8 @@ class ProjectStore:
         project.setdefault("title", project.get("theme", "Projeto sem título"))
         project.setdefault("theme", project.get("title", ""))
         project.setdefault("status", "Em desenvolvimento")
-        project.setdefault("created_at", now_text())
-        project.setdefault("updated_at", now_text())
+        project.setdefault("created_at", "")
+        project.setdefault("updated_at", "")
         project.setdefault("duration", "1h30min")
         project.setdefault("duration_minutes", 90)
         project.setdefault("report_count", len(project.get("sections", [])) or 1)
@@ -180,6 +213,8 @@ class ProjectStore:
         project.setdefault("prompt_name", "Prompt Mestre")
         project.setdefault("master_prompt", "")
         project.setdefault("recordings", [])
+        project.setdefault("opening", "")
+        project.setdefault("closing", "")
         project["sections"] = [
             self._normalize_section(section, index)
             for index, section in enumerate(project.get("sections", []), start=1)
@@ -210,6 +245,8 @@ class ProjectStore:
             (i for i, item in enumerate(projects) if item.get("id") == project.get("id")),
             None,
         )
+        anterior = projects[existing_index] if existing_index is not None else None
+        rd.atualizar_datas(project, anterior, now_text())
         if existing_index is None:
             projects.insert(0, project)
         else:
@@ -252,7 +289,12 @@ class ProjectStore:
 
 
 def section_text(section):
-    """Texto em ordem para o teleprompter, com compatibilidade ao formato antigo."""
+    """Texto em ordem para o teleprompter, com compatibilidade ao formato antigo.
+    Se o relato tem a HISTÓRIA COMPLETA (narração escrita), ela é o que se lê;
+    sem ela, vale o formato anterior (resumo + terror + final)."""
+    narrative = ((section or {}).get("narrative") or "").strip()
+    if narrative:
+        return narrative
     fields = [
         (section or {}).get("summary", ""),
         (section or {}).get("terror", ""),
@@ -283,7 +325,14 @@ class Panel(QFrame):
         if title:
             heading = QLabel(title)
             heading.setObjectName("PanelTitle")
-            self.panel_layout.addWidget(heading)
+            heading.setWordWrap(True)
+            symbol={'TEMA DO EPISÓDIO':'film','QUANTIDADE DE RELATOS':'list','DURAÇÃO DO EPISÓDIO COMPLETO':'clock','PROMPT MESTRE':'file','Estrutura da Gravação':'file','Acompanhamento do Texto':'mic'}.get(title)
+            if symbol: heading_icon(self.panel_layout,heading,symbol,px(18))
+            else:self.panel_layout.addWidget(heading)
+
+
+if IA_DISPONIVEL:
+    ia_interface.configurar(px, Panel)  # mesma escala e painéis do restante do programa
 
 
 class ResizeGrip(QWidget):
@@ -370,55 +419,116 @@ def clear_layout(layout):
             clear_layout(child_layout)
 
 
+def home_recording_status(project):
+    """Somente leitura: consulta o estado persistido de cada roteiro atual."""
+    sections=project.get("sections", [])
+    records=[r for r in project.get("recordings",[]) if r.get("type")=="audio"]
+    latest=max((r.get("transcript_saved_at") or r.get("added_at", "") for r in records),key=rd.data_ord,default="")
+    if not sections or not records:
+        return False, latest, False
+    try:
+        candidates=[]
+        for rec in records:
+            if rec.get("path"):
+                f=Path(rec["path"]).parent.parent
+                path=Path(continuidade.caminho_arquivo(f))
+                if path.is_file() and path not in candidates: candidates.append(path)
+        if not candidates: return False,latest,True
+        path=max(candidates,key=lambda p:p.stat().st_mtime)
+        state=continuidade.carregar(path)
+        valid_wavs=set()
+        for i,section in enumerate(sections):
+            _text,_tokens,units=alinhamento_leitura.preparar_referencia(split_paragraphs(section_text(section)))
+            if not units: return False,latest,True
+            entry=continuidade.relato(state,section.get("id") or f"indice-{i}",continuidade.hash_roteiro([u["n"] for u in units]),len(units))
+            if entry.get("estado")!="concluido" or entry.get("sessao_em_andamento"):
+                return False,latest,True
+            valid_wavs.update(str(Path(x["wav"])) for x in continuidade.sessoes_validas(entry) if x.get("wav"))
+        # Último encerramento das sessões válidas do roteiro atual.
+        concluded=max((r.get("transcript_saved_at", "") for r in records if r.get("path") and str(Path(r["path"])) in valid_wavs),key=rd.data_ord,default="")
+        return True,concluded,True
+    except Exception:
+        return False,latest,bool(records)
+
+
 class ProjectCard(QFrame):
-    def __init__(self, project, on_open, compact=False, parent=None):
+    def __init__(self, project, on_open, compact=False, parent=None, on_delete=None, on_move=None):
         super().__init__(parent)
+        self.project_id=project.get("id", ""); self.on_move=on_move; self._drag_origin=None
+        self.setAcceptDrops(bool(on_move))
         self.setObjectName("ProjectCard")
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        layout = QHBoxLayout(self) if compact else QVBoxLayout(self)
-        layout.setContentsMargins(px(14), px(12), px(14), px(12))
-        layout.setSpacing(px(8))
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Fixed)
+        layout=QVBoxLayout(self); layout.setContentsMargins(px(13),px(12),px(13),px(12)); layout.setSpacing(px(8))
+        sections=project.get("sections",[]); progress=rd.progresso(project)
+        recorded, recording_date, partial=home_recording_status(project)
+        heading=QHBoxLayout(); heading.setSpacing(px(5))
+        heading.addWidget(label_icon("folder",size=px(18)))
+        title=QLabel(titulo_projeto(project)); title.setObjectName("ProjectTitle"); title.setWordWrap(True); heading.addWidget(title,2)
+        meta=QVBoxLayout(); meta.setSpacing(px(2))
+        meta.addWidget(metric("calendar",rd.data_legivel(project.get("created_at"))))
+        detail=QHBoxLayout(); detail.setSpacing(px(5)); detail.addWidget(metric("list",f"{len(sections)} Relato" + ("s" if len(sections)!=1 else ""))); detail.addWidget(metric("clock",str(project.get("duration") or "—").title())); meta.addLayout(detail)
+        heading.addLayout(meta,2)
+        if on_delete:
+            trash=QPushButton(); trash.icon_only("trash"); trash.setIcon(ui_icon("trash","#F17676")); trash.setFixedSize(px(30),px(30)); trash.setToolTip("Excluir Projeto"); trash.clicked.connect(lambda checked=False: on_delete(self.project_id)); heading.addWidget(trash,0,Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(heading)
+        if project.get('category'): layout.addWidget(metric('folder',project['category']))
+        states=QHBoxLayout(); states.setSpacing(px(8))
+        def status_cell(text,ok,when,caption,symbol):
+            group=QWidget(); group.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred); col=QVBoxLayout(group); col.setContentsMargins(0,0,0,0); col.setSpacing(px(3))
+            status=QLabel(text); status.setWordWrap(True); status.setAlignment(Qt.AlignmentFlag.AlignCenter); status.setFixedHeight(px(34)); status.setStyleSheet("QLabel{background:"+("#153C29;color:#62DF91" if ok else "#382B1E;color:#FFCA8D")+";border-radius:6px;font-weight:bold;font-size:11px;}")
+            col.addWidget(status); lab=QLabel(caption); lab.setAlignment(Qt.AlignmentFlag.AlignCenter); lab.setObjectName("Muted"); col.addWidget(lab)
+            date=QLabel(rd.data_legivel(when) if when else "—"); date.setAlignment(Qt.AlignmentFlag.AlignCenter); date.setWordWrap(True); date.setObjectName("Muted"); date.setMinimumHeight(px(28)); col.addWidget(date)
+            states.addWidget(group,1)
+        status_cell("Finalizado" if progress==100 else "Em Desenvolvimento",progress==100,project.get("creation_finalized_at") if progress==100 else project.get("last_edited_at") or project.get("updated_at"),"Criação Finalizada" if progress==100 else "Última Edição","check")
+        divider=QFrame(); divider.setFixedWidth(1); divider.setStyleSheet("background:#34434F;border:none;"); states.addWidget(divider)
+        status_cell("Gravado" if recorded else "Não Gravado",recorded,recording_date,"Gravação Finalizada" if recorded else "Última Sessão" if partial else "Aguardando Gravação","mic")
+        layout.addLayout(states)
+        layout.addWidget(metric("file","CONTEÚDO DOS RELATOS"))
+        topics=" | ".join(f"{i:02d}. {rd.assunto_compacto(x)}" for i,x in enumerate(sections,1)) or "PLANEJAMENTO AINDA NÃO INICIADO"
+        summary=QLabel(topics); summary.setWordWrap(True); summary.setObjectName("ProjectSummary"); summary.setToolTip(topics)
+        summary.setMinimumHeight(px(36)); summary.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Preferred); summary.setAlignment(Qt.AlignmentFlag.AlignTop); layout.addWidget(summary)
+        open_button=QPushButton("Abrir Projeto"); open_button.setObjectName("SmallRedButton"); open_button.clicked.connect(lambda: on_open(project.get("id"))); layout.addWidget(open_button)
+        progress_row=QHBoxLayout(); value=QLabel(f"{progress}%"); value.setStyleSheet("font-weight:bold;color:"+("#22C55E" if progress==100 else "#60B9FF")); progress_row.addWidget(value)
+        bar=QProgressBar(); bar.setObjectName("ProjectProgress"); bar.setProperty("done",progress==100); bar.setRange(0,100); bar.setValue(progress); bar.setTextVisible(False); progress_row.addWidget(bar,1); layout.addLayout(progress_row)
+        for child in self.findChildren(QLabel): child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents,True)
 
-        top = QHBoxLayout()
-        icon = QLabel("▣")
-        icon.setObjectName("ProjectIcon")
-        title = QLabel(project.get("title") or "Projeto sem título")
-        title.setObjectName("ProjectTitle")
-        title.setWordWrap(True)
-        top.addWidget(icon)
-        top.addWidget(title, 1)
-        status = QLabel(project.get("status", "Rascunho"))
-        status.setObjectName("ProjectStatus")
-        top.addWidget(status)
-        layout.addLayout(top)
-
-        sections = project.get("sections", [])
-        count = len(sections)
-        updated = project.get("updated_at", "")
-        info = QLabel(f"{count} relato(s)  •  Atualizado: {updated}")
-        info.setObjectName("Muted")
-        layout.addWidget(info)
-
-        if not compact:
-            summary = " ".join(
-                split_paragraphs("\n\n".join(section_text(s) for s in sections))[:1]
-            )
-            if summary:
-                summary_label = QLabel(summary[:150] + ("…" if len(summary) > 150 else ""))
-                summary_label.setObjectName("ProjectSummary")
-                summary_label.setWordWrap(True)
-                layout.addWidget(summary_label)
-
-        open_button = QPushButton("Abrir projeto  →" if not compact else "Abrir →")
-        open_button.setObjectName("SmallRedButton")
-        open_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        open_button.clicked.connect(lambda: on_open(project.get("id")))
-        if compact:
-            layout.addWidget(open_button)
-        else:
-            layout.addStretch()
-            layout.addWidget(open_button)
-
+    def mousePressEvent(self,event):
+        if self.on_move and event.button()==Qt.MouseButton.LeftButton:
+            self._drag_origin=event.position().toPoint(); self.setCursor(Qt.CursorShape.SizeAllCursor); event.accept(); return
+        super().mousePressEvent(event)
+    def mouseReleaseEvent(self,event):
+        self._drag_origin=None; self.unsetCursor(); super().mouseReleaseEvent(event)
+    def mouseMoveEvent(self,event):
+        if self._drag_origin is None or not event.buttons()&Qt.MouseButton.LeftButton:
+            return super().mouseMoveEvent(event)
+        if (event.position().toPoint()-self._drag_origin).manhattanLength()<QApplication.startDragDistance(): return
+        origin=self._drag_origin; self._drag_origin=None; drag=QDrag(self); mime=QMimeData(); mime.setData('application/x-fabrica-projeto',self.project_id.encode()); drag.setMimeData(mime)
+        drag.setPixmap(self.grab()); drag.setHotSpot(origin)
+        cursor=ui_icon("move",size=24).pixmap(QSize(24,24))
+        if not cursor.isNull(): drag.setDragCursor(cursor,Qt.DropAction.MoveAction)
+        home=self.parentWidget().parentWidget()
+        if hasattr(home,'begin_preview_move'): home.begin_preview_move(self.project_id)
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
+        effect=QGraphicsOpacityEffect(self);effect.setOpacity(0.20);self.setGraphicsEffect(effect)
+        try: result=drag.exec(Qt.DropAction.MoveAction)
+        finally:
+            self.unsetCursor(); self.setGraphicsEffect(None)
+            if hasattr(home,'end_preview_move'): home.end_preview_move()
+    def dragEnterEvent(self,event):
+        if self.on_move and event.mimeData().hasFormat('application/x-fabrica-projeto') and isinstance(event.source(),ProjectCard): event.acceptProposedAction()
+    def dragMoveEvent(self,event):
+        if self.on_move and event.mimeData().hasFormat('application/x-fabrica-projeto'):
+            event.acceptProposedAction()
+            home=self.parentWidget().parentWidget()
+            if hasattr(home,'preview_move'): home.preview_move(bytes(event.mimeData().data('application/x-fabrica-projeto')).decode(),self.project_id)
+    def dropEvent(self,event):
+        if self.on_move and isinstance(event.source(),ProjectCard) and event.mimeData().hasFormat('application/x-fabrica-projeto'):
+            src=bytes(event.mimeData().data('application/x-fabrica-projeto')).decode(); dst=self.project_id
+            after=event.position().x()>self.width()/2
+            event.setDropAction(Qt.DropAction.MoveAction);event.accept()
+            home=self.parentWidget().parentWidget()
+            if hasattr(home,'commit_preview_move'): home.commit_preview_move(src,dst)
+            else: QTimer.singleShot(0,lambda:self.on_move(src,dst,after))
 
 class ProjectHomePage(QWidget):
     def __init__(self, store, on_open_project, on_new_project):
@@ -427,6 +537,7 @@ class ProjectHomePage(QWidget):
         self.on_open_project = on_open_project
         self.on_new_project = on_new_project
         self.view_mode = "grid"
+        self._order_path=self.store.directory/"ordem_projetos.json"
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(px(24), px(20), px(24), px(20))
@@ -438,14 +549,14 @@ class ProjectHomePage(QWidget):
         title.setObjectName("PageTitle")
         subtitle = QLabel("Cada projeto representa um vídeo do seu canal.")
         subtitle.setObjectName("Muted")
-        heading_box.addWidget(title)
+        heading_icon(heading_box,title,"folder",px(24))
         heading_box.addWidget(subtitle)
-        header.addLayout(heading_box, 1)
+        header.addLayout(heading_box)
 
         self.new_button = QPushButton("＋  Criar Novo Episódio")
         self.new_button.setObjectName("PrimaryButton")
         self.new_button.clicked.connect(self.on_new_project)
-        header.addWidget(self.new_button)
+        header.addStretch()
         outer.addLayout(header)
 
         tools = QHBoxLayout()
@@ -453,50 +564,44 @@ class ProjectHomePage(QWidget):
         self.search.setObjectName("SearchInput")
         self.search.setPlaceholderText("Buscar roteiro ou projeto...")
         self.search.textChanged.connect(self.refresh)
-        tools.addWidget(self.search, 1)
-
-        self.grid_button = QPushButton("▦  Grade")
-        self.grid_button.setObjectName("ViewToggleActive")
-        self.list_button = QPushButton("☷  Lista")
-        self.list_button.setObjectName("ViewToggle")
-        self.grid_button.clicked.connect(lambda: self.set_view("grid"))
-        self.list_button.clicked.connect(lambda: self.set_view("list"))
-        tools.addWidget(self.grid_button)
-        tools.addWidget(self.list_button)
+        self.search.setMaximumWidth(px(390))
+        self.search.addAction(ui_icon("search"), QLineEdit.ActionPosition.LeadingPosition)
+        tools.addWidget(self.search,1)
+        self.search.setFixedHeight(px(44)); self.new_button.setFixedHeight(px(44)); tools.addWidget(self.new_button)
+        self.category_filter=QComboBox(); self.category_filter.setObjectName("HomeCategoryFilter")
+        self.category_filter.addItems(["Todos",*CATEGORIAS_EPISODIO]); self.category_filter.setToolTip("Filtrar projetos por categoria")
+        self.category_filter.setMinimumContentsLength(17); self.category_filter.setFixedHeight(px(44))
+        category_label=QLabel("Categorias:"); category_label.setObjectName("Muted"); tools.addWidget(category_label); tools.addWidget(self.category_filter)
+        self.category_filter.currentTextChanged.connect(self.refresh)
+        tools.addStretch()
         outer.addLayout(tools)
-
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.content = QWidget()
-        self.content_layout = QGridLayout(self.content)
-        self.content_layout.setContentsMargins(0, px(4), 0, px(4))
-        self.content_layout.setSpacing(px(14))
-        self.scroll.setWidget(self.content)
-        outer.addWidget(self.scroll, 1)
+        self.content=QWidget(); self.content_layout=QGridLayout(self.content)
+        self.content_layout.setContentsMargins(0,px(4),0,px(4)); self.content_layout.setSpacing(px(14))
+        self.content_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        outer.addWidget(self.content,0); outer.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._last_columns=0
         self.refresh()
 
-    def resizeEvent(self, event):
+    def resizeEvent(self,event):
         super().resizeEvent(event)
-        if hasattr(self, "content_layout"):
+        if hasattr(self,'content_layout') and not getattr(self,"_drag_src",None) and self._last_columns!=self.columns():
             self.refresh()
 
-    def set_view(self, mode):
-        self.view_mode = mode
-        self.grid_button.setObjectName("ViewToggleActive" if mode == "grid" else "ViewToggle")
-        self.list_button.setObjectName("ViewToggleActive" if mode == "list" else "ViewToggle")
-        self.grid_button.style().unpolish(self.grid_button)
-        self.grid_button.style().polish(self.grid_button)
-        self.list_button.style().unpolish(self.list_button)
-        self.list_button.style().polish(self.list_button)
+    def columns(self):
+        width=max(1,self.width()-px(48))
+        return 3 if width>=px(1500) else 2 if width>=px(830) else 1
+
+    def set_view(self,mode):
+        self.view_mode="grid"
         self.refresh()
 
     def refresh(self):
         clear_layout(self.content_layout)
         query = self.search.text().strip().lower()
-        projects = self.store.all()
+        projects = self.ordered_projects()
+        if self.category_filter.currentText() != 'Todos': projects=[p for p in projects if p.get('category')==self.category_filter.currentText()]
         if query:
-            projects = [p for p in projects if query in p.get("title", "").lower()]
+            projects = [p for p in projects if query in titulo_projeto(p).lower()]
 
         if not projects:
             empty = QFrame()
@@ -504,7 +609,7 @@ class ProjectHomePage(QWidget):
             empty_layout = QVBoxLayout(empty)
             empty_layout.setContentsMargins(px(24), px(34), px(24), px(34))
             empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty_icon = QLabel("▣")
+            empty_icon = label_icon("folder",size=px(36))
             empty_icon.setObjectName("EmptyIcon")
             empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
             message = QLabel(
@@ -519,23 +624,80 @@ class ProjectHomePage(QWidget):
             empty_layout.addWidget(empty_icon)
             empty_layout.addWidget(message)
             empty_layout.addWidget(create, 0, Qt.AlignmentFlag.AlignCenter)
-            self.content_layout.addWidget(empty, 0, 0, 1, 3)
+            self._last_columns=self.columns()
+            self.content_layout.addWidget(empty, 0, 0, 1, self._last_columns)
+            self.content.updateGeometry(); self.updateGeometry()
+            win=self.window()
+            if hasattr(win,"pages"): win.pages.refresh_size()
             return
 
         if self.view_mode == "grid":
-            width = max(1, self.scroll.viewport().width())
-            columns = 3 if width >= px(1100) else 2 if width >= px(680) else 1
+            width = max(1, self.width())
+            columns = self.columns()
+            self._last_columns=columns
+            for col in range(3): self.content_layout.setColumnStretch(col,0)
             for index, project in enumerate(projects):
-                card = ProjectCard(project, self.on_open_project, compact=False)
+                card = ProjectCard(project, self.on_open_project, compact=False,on_delete=self.delete_project,on_move=self.move_project)
                 self.content_layout.addWidget(card, index // columns, index % columns)
             for col in range(columns):
                 self.content_layout.setColumnStretch(col, 1)
         else:
             for index, project in enumerate(projects):
-                card = ProjectCard(project, self.on_open_project, compact=True)
+                card = ProjectCard(project, self.on_open_project, compact=True,on_delete=self.delete_project,on_move=self.move_project)
                 self.content_layout.addWidget(card, index, 0)
             self.content_layout.setColumnStretch(0, 1)
-        self.content_layout.setRowStretch(self.content_layout.rowCount(), 1)
+        self.content_layout.setRowStretch(self.content_layout.rowCount(), 0)
+        self.content.updateGeometry(); self.updateGeometry()
+        win=self.window()
+        if hasattr(win,'pages'): win.pages.refresh_size()
+    def begin_preview_move(self,src):
+        self._drag_cards=[self.content_layout.itemAt(i).widget() for i in range(self.content_layout.count()) if isinstance(self.content_layout.itemAt(i).widget(),ProjectCard)]
+        self._preview_ids=[c.project_id for c in self._drag_cards]; self._drag_src=src; self._last_hover=None
+    def preview_move(self,src,dst):
+        if src==dst or getattr(self,'_drag_src',None)!=src or getattr(self,'_last_hover',None)==dst: return
+        ids=self._preview_ids
+        if src not in ids or dst not in ids: return
+        self._last_hover=dst
+        self._preview_ids=pr2.reorder(ids,src,dst,ids.index(src)<ids.index(dst))
+        from PySide6.QtCore import QPropertyAnimation
+        for anim in getattr(self,'_move_animations',[]):anim.stop();anim.deleteLater()
+        before={c.project_id:c.pos() for c in self._drag_cards}
+        byid={c.project_id:c for c in self._drag_cards}; cols=self.columns()
+        for c in self._drag_cards:self.content_layout.removeWidget(c)
+        for i,pid in enumerate(self._preview_ids): self.content_layout.addWidget(byid[pid],i//cols,i%cols)
+        self.content_layout.activate(); self._move_animations=[]
+        for c in self._drag_cards:
+            end=c.pos()
+            if c.project_id!=src and end!=before[c.project_id]:
+                anim=QPropertyAnimation(c,b'pos',c);anim.setDuration(100);anim.setStartValue(before[c.project_id]);anim.setEndValue(end);anim.start();self._move_animations.append(anim)
+    def commit_preview_move(self,src,dst):
+        self.preview_move(src,dst)
+        visible=getattr(self,'_preview_ids',[]); ids=[p.get('id') for p in self.ordered_projects()]
+        it=iter(visible); merged=[next(it) if x in visible else x for x in ids]
+        try: pr2.atomic_json(self._order_path,merged)
+        except OSError as e: QMessageBox.warning(self,'Ordem dos Projetos',str(e))
+    def end_preview_move(self):
+        self._drag_src=None
+        for anim in getattr(self,'_move_animations',[]):anim.stop();anim.deleteLater()
+        self._move_animations=[]
+        QTimer.singleShot(20,self.refresh)
+    def ordered_projects(self):
+        ps=self.store.all()
+        try: order=pr2.read_json(self._order_path)
+        except (OSError,ValueError): order=[]
+        if not isinstance(order,list): order=[]
+        order=[x for x in order if isinstance(x,str)]
+        rank={x:i for i,x in enumerate(order)}
+        return sorted(ps,key=lambda p:rank.get(p.get('id'),-1))
+    def move_project(self,src,dst,after):
+        ids=[p.get('id') for p in self.ordered_projects()]
+        if src not in ids or dst not in ids or src==dst: return
+        try: pr2.atomic_json(self._order_path,pr2.reorder(ids,src,dst,ids.index(src)<ids.index(dst)))
+        except OSError as e: QMessageBox.warning(self,'Ordem dos Projetos',str(e)); return
+        self.refresh()
+    def delete_project(self,pid):
+        win=self.window()
+        if hasattr(win,'delete_project_confirmed'): win.delete_project_confirmed(pid)
 
 
 class PromptStore:
@@ -696,7 +858,7 @@ class PromptLibraryPage(QWidget):
         title.setObjectName("PageTitle")
         subtitle = QLabel("Gerencie o Prompt Mestre e outros modelos usados na criação dos episódios.")
         subtitle.setObjectName("Muted")
-        title_box.addWidget(title)
+        heading_icon(title_box,title,"file",px(22))
         title_box.addWidget(subtitle)
         header.addLayout(title_box, 1)
         new_button = QPushButton("＋  Novo Prompt")
@@ -834,6 +996,7 @@ class CharacterNameRow(QFrame):
         self.setObjectName("ProtagonistNameRow" if protagonist else "CharacterNameRow")
         self.on_refresh = on_refresh
         self.on_remove = on_remove
+        self.original_name = name
         self.name_edit = QLineEdit(name)
         self.name_edit.setObjectName("CharacterNameInput")
         self.name_edit.setReadOnly(True)
@@ -870,9 +1033,10 @@ class CharacterNameRow(QFrame):
 
 
 class ReportEditor(QFrame):
-    def __init__(self, section, index, theme, master_prompt, on_save, on_prompt, on_changed, parent=None):
+    def __init__(self, section, index, theme, master_prompt, on_save, on_prompt, on_changed, parent=None, ai=None):
         super().__init__(parent)
         self.setObjectName("ReportCard")
+        self.ai = ai  # controlador da Central de IA (None = comportamento anterior)
         self.section = dict(section or {})
         self.index = index
         self.theme = theme
@@ -884,13 +1048,15 @@ class ReportEditor(QFrame):
         self.male_rows = []
         self.last_changed_field = "summary"
         self._loading = True
+        self.voice_controls={}; self.alter_buttons={}; self._voz=None
+        self._validated_voice=None; self._dirty_fields=set(self.section.get("pending_fields",[]))
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(px(14), px(12), px(14), px(12))
         outer.setSpacing(px(8))
 
         header = QHBoxLayout()
-        number = QLabel(f"RELATO {index:02d}")
+        number = QLabel(f"RELATO {index:02d}"); self.number_label=number
         number.setObjectName("ReportNumber")
         header.addWidget(number)
         header.addStretch()
@@ -899,6 +1065,8 @@ class ReportEditor(QFrame):
         recreate.setToolTip("Preparar a recriação completa somente deste relato, mantendo tema e Prompt Mestre")
         recreate.clicked.connect(self.prepare_recreate)
         header.addWidget(recreate)
+        trash=QPushButton();trash.icon_only('trash');trash.setObjectName('MiniActionButton');trash.setToolTip('Excluir Relato');trash.clicked.connect(lambda: self.ai.pagina.delete_single_report(self) if self.ai else None);header.addWidget(trash)
+        self.recreate_button = recreate
         outer.addLayout(header)
 
         title_row = QHBoxLayout()
@@ -912,9 +1080,16 @@ class ReportEditor(QFrame):
         title_refresh.setToolTip("Preparar sugestão de novo título")
         title_refresh.clicked.connect(self.prepare_title_prompt)
         title_row.addWidget(title_refresh)
+        self.title_button = title_refresh
         outer.addLayout(title_row)
 
-        self.summary_edit = self.add_text_field(outer, "RESUMO DO RELATO", "summary", self.section.get("summary", self.section.get("text", "")), 118)
+        columns=QHBoxLayout(); columns.setSpacing(px(9))
+        cols=[QVBoxLayout() for _ in range(3)]
+        for col in cols: columns.addLayout(col,1)
+        self.summary_edit = self.add_text_field(cols[0], "RESUMO DO RELATO", "summary", self.section.get("summary", self.section.get("text", "")), 210)
+        self.terror_edit = self.add_text_field(cols[1], "PARTES DE TERROR", "terror", self.section.get("terror", ""), 210)
+        self.ending_edit = self.add_text_field(cols[2], "FINAL DO RELATO", "ending", self.section.get("ending", ""), 210)
+        outer.addLayout(columns)
         protagonist_row = QHBoxLayout()
         protagonist_label = QLabel("PROTAGONISTA:")
         protagonist_label.setObjectName("ProtagonistCaption")
@@ -923,7 +1098,8 @@ class ReportEditor(QFrame):
         self.protagonist_edit.setObjectName("InlineProtagonistInput")
         self.protagonist_edit.setPlaceholderText("Nome")
         self.protagonist_edit.textChanged.connect(lambda: self.changed("protagonist"))
-        protagonist_row.addWidget(self.protagonist_edit, 1)
+        self.protagonist_edit.setMaximumWidth(px(235))
+        protagonist_row.addWidget(self.protagonist_edit)
         age_label = QLabel("IDADE")
         age_label.setObjectName("Muted")
         protagonist_row.addWidget(age_label)
@@ -938,20 +1114,55 @@ class ReportEditor(QFrame):
         self.protagonist_gender.setCurrentText(self.section.get("protagonist_gender", "Feminino"))
         self.protagonist_gender.setObjectName("CompactCombo")
         self.protagonist_gender.currentTextChanged.connect(lambda: self.changed("protagonist_gender"))
+        self.protagonist_gender.setMaximumWidth(px(145))
         protagonist_row.addWidget(self.protagonist_gender)
-        outer.addLayout(protagonist_row)
+        protagonist_row.addStretch()
+        # Mantém os dados internos sem controles visíveis.
+        hidden=QWidget(self);hidden.setLayout(protagonist_row);hidden.hide()
+        self.update_protagonist_header()
 
-        self.terror_edit = self.add_text_field(outer, "PARTES DE TERROR", "terror", self.section.get("terror", ""), 118)
-        self.ending_edit = self.add_text_field(outer, "FINAL DO RELATO", "ending", self.section.get("ending", ""), 118)
+        # HISTÓRIA COMPLETA (narração): é o texto lido no teleprompter quando existe
+        story_header = QHBoxLayout()
+        story_label = QLabel("HISTÓRIA COMPLETA — NARRAÇÃO (texto do teleprompter)")
+        story_label.setObjectName("FieldLabel")
+        story_header.addWidget(story_label)
+        story_header.addStretch()
+        self.story_button = QPushButton("✦  ESCREVER HISTÓRIA COMPLETA")
+        self.story_button.setObjectName("SmallRedButton")
+        self.story_button.setToolTip("A IA selecionada escreve a narrativa completa deste relato, em blocos, a partir da "
+                                     "ficha (três blocos, nomes e duração), seguindo o Prompt Mestre")
+        self.story_button.clicked.connect(self.prepare_story)
+        self.story_change_badge=QFrame(); self.story_change_badge.setObjectName('StoryChangeBadge'); badge_layout=QVBoxLayout(self.story_change_badge); badge_layout.setContentsMargins(4,2,4,2);badge_layout.setSpacing(2)
+        self.story_change_label=QLabel();self.story_change_label.setAlignment(Qt.AlignmentFlag.AlignCenter);badge_layout.addWidget(self.story_change_label)
+        badge_date_row=QHBoxLayout();badge_date_row.addStretch();self.story_change_icon=label_icon('calendar',size=px(14));badge_date_row.addWidget(self.story_change_icon);self.story_change_date=QLabel();badge_date_row.addWidget(self.story_change_date);badge_date_row.addStretch();badge_layout.addLayout(badge_date_row)
+        pair=QHBoxLayout();pair.addWidget(self.story_change_badge,1);pair.addWidget(self.story_button,1)
+        self.story_change_badge.setFixedHeight(px(58));self.story_button.setFixedHeight(px(58));self.story_change_badge.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed);self.story_button.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
+        outer.addLayout(story_header)
+        outer.addLayout(pair)
+        self.narrative_edit = QTextEdit()
+        self.narrative_edit.setObjectName("ReportTextEdit")
+        self.narrative_edit.setMinimumHeight(px(230))
+        self.narrative_edit.setPlaceholderText("A história completa aparece aqui. Sem ela, o teleprompter lê "
+                                               "Resumo + Partes de terror + Final, como antes.")
+        self.narrative_edit.setPlainText(self.section.get("narrative", "") or "")
+        self.narrative_edit.textChanged.connect(lambda: self.changed("narrative"))
+        outer.addWidget(self.narrative_edit)
+        self.story_status = QLabel("")
+        self.story_status.setObjectName("Muted")
+        self.story_status.setWordWrap(True)
+        outer.addWidget(self.story_status)
+        self._refresh_story_status()
 
         harmony_row = QHBoxLayout()
         harmony = QPushButton("✓  CRIAR HARMONIA")
         harmony.setObjectName("HarmonyButton")
         harmony.clicked.connect(self.prepare_harmony_prompt)
+        self.harmony_button = harmony
         self.harmony_status = QLabel(self.section.get("harmony_status", "Aguardando verificação de harmonia"))
         self.harmony_status.setObjectName("HarmonyWaiting")
         self.harmony_status.setWordWrap(True)
         harmony_row.addWidget(harmony)
+        self.harmony_reload=QPushButton("↻"); self.harmony_reload.setObjectName("MiniActionButton"); self.harmony_reload.setToolTip("Verificar Harmonia Novamente"); self.harmony_reload.clicked.connect(self.prepare_harmony_prompt); harmony_row.addWidget(self.harmony_reload)
         harmony_row.addWidget(self.harmony_status, 1)
         outer.addLayout(harmony_row)
 
@@ -989,38 +1200,62 @@ class ReportEditor(QFrame):
 
         footer = QHBoxLayout()
         footer.addStretch()
-        recreate_names = QPushButton("↻  Recriar nomes")
+        recreate_names = QPushButton("↻  Recriar Nomes")
         recreate_names.setObjectName("SecondaryButton")
         recreate_names.clicked.connect(self.recreate_names)
+        self.names_button = recreate_names
+        self.approve_names_button=QPushButton("APROVAR NOMES")
+        self.approve_names_button.setObjectName("ApproveNamesButton")
+        self.approve_names_button.clicked.connect(self.approve_names)
         save = QPushButton("✓  Salvar Relato")
         save.setObjectName("SaveReportButton")
         save.clicked.connect(self.save_report)
         footer.addWidget(recreate_names)
+        footer.addWidget(self.approve_names_button)
         footer.addWidget(save)
         outer.addLayout(footer)
 
         self._load_character_rows()
         self._loading = False
+        self._approved_roster=self.section.get("approved_roster") or self.roster(); self.section["approved_roster"]=self._approved_roster
+        self.refresh_name_approval()
+        self.update_harmony()
+        self.refresh_alter()
 
     def add_text_field(self, parent_layout, label_text, field_key, initial, height):
         header = QHBoxLayout()
         label = QLabel(label_text)
         label.setObjectName("FieldLabel")
         header.addWidget(label)
-        header.addStretch()
         mic = QPushButton("🎙")
         mic.setObjectName("MicrophoneButton")
-        mic.setToolTip("Gravação e transcrição ainda não conectadas")
+        mic.setToolTip("Falar uma instrução de edição para a IA")
+        if not hasattr(self,"edit_mics"): self.edit_mics=[]
+        self.edit_mics.append(mic)
         mic.clicked.connect(lambda: self.microphone_not_connected(field_key))
         header.addWidget(mic)
+        status=QLabel("Aguardando"); status.setObjectName("Muted"); header.addWidget(status)
+        self.voice_controls[field_key]=(mic,status)
+        header.addStretch()
         parent_layout.addLayout(header)
         editor = QTextEdit()
         editor.setObjectName("ReportTextEdit")
         editor.setMinimumHeight(px(height))
+        editor.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         editor.setPlainText(initial or "")
         editor.textChanged.connect(lambda: self.changed(field_key))
+        editor.document().documentLayout().documentSizeChanged.connect(lambda _size: QTimer.singleShot(0,self.fit_planning_fields))
         parent_layout.addWidget(editor)
+        alter=QPushButton("ALTERAR"); alter.setObjectName("FieldAlterButton"); alter.setProperty("ok",False); alter.setFixedHeight(px(34)); alter.clicked.connect(lambda checked=False: self.alter_field(field_key)); self.alter_buttons[field_key]=alter
+        parent_layout.addWidget(alter)
         return editor
+
+    def fit_planning_fields(self):
+        editors=[getattr(self,k,None) for k in ("summary_edit","terror_edit","ending_edit")]
+        if any(e is None for e in editors): return
+        height=max(px(210),max(int(e.document().size().height())+px(22) for e in editors))
+        for editor in editors:
+            if editor.minimumHeight()!=height: editor.setMinimumHeight(height)
 
     def _load_character_rows(self):
         female = list(self.section.get("female_names", []))
@@ -1049,31 +1284,33 @@ class ReportEditor(QFrame):
                 lambda checked=False, i=index, g=gender: self.remove_character(g, i),
                 protagonist=is_protagonist,
             )
+            row.name_edit.textEdited.connect(lambda _text, r=row: self.name_edited(r))
             rows.append(row)
             layout.addWidget(row)
         layout.addStretch()
 
-    def _names(self, gender):
-        rows = self.female_rows if gender == "Feminino" else self.male_rows
-        return [row.value() for row in rows if row.value()]
+    def _names(self,gender):
+        rows=self.female_rows if gender=="Feminino" else self.male_rows
+        return [row.original_name for row in rows if row.original_name]
 
     def add_character(self, gender):
+        if any(row.original_name!=row.value() for row in self._all_name_rows()):
+            QMessageBox.information(self,"Nomes Pendentes","Aprove os nomes antes de acrescentar personagens."); return
         names = self._names(gender)
         names.append(make_random_name(gender, self.compound_check.isChecked(), names))
         self._render_character_rows(gender, names)
         self.changed("characters")
 
-    def refresh_character_name(self, gender, index):
-        names = self._names(gender)
-        if index >= len(names):
-            return
-        protagonist = self.protagonist_edit.text().strip()
-        exclude = names + ([protagonist] if protagonist else [])
-        names[index] = make_random_name(gender, self.compound_check.isChecked(), exclude)
-        self._render_character_rows(gender, names)
-        self.changed("characters")
+    def refresh_character_name(self,gender,index):
+        rows=self.female_rows if gender=="Feminino" else self.male_rows
+        if index>=len(rows): return
+        try:
+            rows[index].name_edit.setText(self._name_pool(gender,self._excluded_names())); self.name_edited(rows[index])
+        except ValueError as e: QMessageBox.warning(self,"Nomes",str(e))
 
     def remove_character(self, gender, index):
+        if any(row.original_name!=row.value() for row in self._all_name_rows()):
+            QMessageBox.information(self,"Nomes Pendentes","Aprove os nomes antes de remover personagens."); return
         names = self._names(gender)
         if index >= len(names):
             return
@@ -1084,34 +1321,102 @@ class ReportEditor(QFrame):
         self._render_character_rows(gender, names)
         self.changed("characters")
 
+    def _all_name_rows(self):
+        return self.female_rows+self.male_rows
+
+    def roster(self):
+        return {'female':self._names('Feminino'),'male':self._names('Masculino'),'protagonist':self.protagonist_edit.text().strip(),'gender':self.protagonist_gender.currentText()}
+    def has_pending_names(self):
+        return self.roster()!=getattr(self,'_approved_roster',self.roster()) or any(r.original_name!=r.value() for r in self._all_name_rows())
+    def refresh_name_approval(self):
+        pending=self.has_pending_names()
+        self.approve_names_button.setText('APROVAR NOMES' if pending else 'NOMES APROVADOS')
+        self.approve_names_button.setProperty('ok',not pending); self.approve_names_button.style().unpolish(self.approve_names_button);self.approve_names_button.style().polish(self.approve_names_button)
+        self.approve_names_button.setEnabled(pending and not (self.ai and self.ai.servico.ocupado))
+
+    def name_edited(self,row):
+        self.refresh_name_approval()
+
+    def _name_pool(self,gender,exclude):
+        pool=FEMALE_NAMES if gender=="Feminino" else MALE_NAMES
+        extra=(["Alice","Sofia","Lorena","Laura","Cecília","Mirela","Natália","Ester","Ana","Maria","Lívia","Mônica","Paula","Raquel","Cíntia","Viviane","Letícia","Érica","Adriana","Nádia"] if gender=="Feminino" else ["João","Miguel","Pedro","Caio","Lucas","Matheus","Mateus","Bruno","Igor","Davi","Augusto","José","Carlos","Felipe","Leandro","Renato","Alexandre","Vítor","Lúcio","Mauro"])
+        allnames=pool+extra
+        available=[x for x in allnames if rd.chave_nome(x) not in exclude]
+        if not available: raise ValueError("Nomes disponíveis esgotados. Edite manualmente.")
+        first=random.choice(available)
+        if self.compound_check.isChecked() and random.random()<0.30:
+            second=random.choice([x for x in allnames if x!=first]); return first+" "+second
+        return first
+
+    def _excluded_names(self):
+        names=[r.original_name for r in self._all_name_rows()]+[r.value() for r in self._all_name_rows()]
+        if self.ai:
+            for i,sec in enumerate(self.ai._projeto_atual()["sections"]):
+                if i!=self.index-1: names.extend(sec.get("female_names",[])+sec.get("male_names",[]))
+        return {rd.chave_nome(x) for x in names}
+
     def recreate_names(self):
-        allow_compound = self.compound_check.isChecked()
-        protagonist = self.protagonist_edit.text().strip()
-        gender = self.protagonist_gender.currentText()
-        female = [make_random_name("Feminino", allow_compound) for _ in self._names("Feminino")]
-        male = [make_random_name("Masculino", allow_compound) for _ in self._names("Masculino")]
-        if protagonist:
-            target = female if gender == "Feminino" else male
-            if protagonist in target:
-                target.remove(protagonist)
-            target.insert(0, protagonist)
-        self._render_character_rows("Feminino", female)
-        self._render_character_rows("Masculino", male)
-        self.changed("characters")
+        if not self._all_name_rows():
+            QMessageBox.information(self,"Recriar Nomes","Não há personagens nomeados neste relato."); return
+        try:
+            exclude=self._excluded_names(); proposals=[]
+            for gender,rows in (("Feminino",self.female_rows),("Masculino",self.male_rows)):
+                for row in rows:
+                    n=self._name_pool(gender,exclude); exclude.add(rd.chave_nome(n)); exclude.add(rd.chave_nome(n.split()[0])); proposals.append((row,n))
+            for row,n in proposals: row.name_edit.setText(n)
+            self.name_edited(None)
+        except ValueError as e: QMessageBox.warning(self,"Nomes",str(e))
+
+    def approve_names(self):
+        try:
+            pairs=[(r.original_name,r.value()) for r in self._all_name_rows()]
+            mapping=rd.mapa_seguro(pairs)
+            # section_data fornece nomes ORIGINAIS enquanto propostas não aprovadas.
+            current=self.section_data()
+            protagonist=current.get("protagonist","")
+            if protagonist and protagonist not in mapping: mapping[protagonist]=protagonist
+            if len({rd.chave_nome(x) for x in mapping.values()})!=len(mapping): raise ValueError("Há nomes duplicados.")
+            if self.ai:
+                for i,sec in enumerate(self.ai._projeto_atual()["sections"]):
+                    if i==self.index-1: continue
+                    other={rd.chave_nome(x) for x in sec.get("female_names",[])+sec.get("male_names",[])}
+                    if any(rd.chave_nome(b) in other for a,b in mapping.items() if a!=b): raise ValueError("Um dos nomes já pertence a outro relato. Escolha outro.")
+            data=rd.aplicar_nomes(current,mapping)
+            structural=self.roster()!=self._approved_roster
+            if structural:
+                if not self.ai: raise ValueError('Central de IA indisponível para integrar personagens.')
+                self.ai.aprovar_personagens(self,current,data,self._approved_roster)
+                return
+            data['approved_roster']={'female':data['female_names'],'male':data['male_names'],'protagonist':data['protagonist'],'gender':data['protagonist_gender']}
+            self.apply_section(data)
+            self.approve_names_button.setText("NOMES APROVADOS")
+            self.approve_names_button.setEnabled(False)
+            if self.ai: self.ai.pagina.persist_draft("Nomes aprovados e sincronizados com a história.",[self.index-1])
+        except ValueError as e: QMessageBox.warning(self,"Aprovar Nomes",str(e))
 
     def changed(self, field_key):
         if self._loading:
             return
+        if field_key == "narrative":
+            self._refresh_story_status()
         self.last_changed_field = field_key
+        if field_key in self.alter_buttons:self._dirty_fields.add(field_key);self.section['pending_fields']=sorted(self._dirty_fields)
+        if field_key=='narrative' and self.section.get('narrative') and self.narrative_edit.toPlainText().strip()!=self.section.get('narrative',''):
+            self.section['narrative_changed_at']=now_text();self._refresh_story_status()
+        self._validated_voice=None; self.section.pop("fields_ok_signature",None)
+        self.refresh_alter()
+        if field_key in ("characters","protagonist","protagonist_gender"): self.refresh_name_approval()
         self.section["saved_at"] = ""
         self.harmony_status.setText("Aguardando verificação de harmonia")
+        self.section.pop("originality_signature",None)
+        self.update_harmony()
         self.on_changed()
 
     def section_data(self):
         summary = self.summary_edit.toPlainText().strip()
         terror = self.terror_edit.toPlainText().strip()
         ending = self.ending_edit.toPlainText().strip()
-        data = {
+        data = {**self.section,
             "id": self.section.get("id") or str(uuid.uuid4()),
             "title": self.title_edit.text().strip() or f"Relato {self.index}",
             "summary": summary,
@@ -1124,11 +1429,19 @@ class ReportEditor(QFrame):
             "female_names": self._names("Feminino"),
             "male_names": self._names("Masculino"),
             "allow_compound": self.compound_check.isChecked(),
+            "approved_roster": getattr(self,"_approved_roster",self.roster()),
             "harmony_status": self.harmony_status.text(),
             "last_changed_field": self.last_changed_field,
             "versions": list(self.section.get("versions", [])),
             "saved_at": self.section.get("saved_at", ""),
+            "narrative": self.narrative_edit.toPlainText().strip(),
+            "characters": self._characters_with_roles(),
+            "target_minutes": self.section.get("target_minutes"),
+            "ia_meta": dict(self.section.get("ia_meta", {}) or {}),
+            "ia_geracoes": list(self.section.get("ia_geracoes", []) or []),
+            "ia_revisao": list(self.section.get("ia_revisao", []) or []),
         }
+        data["text"] = section_text(data)
         protagonist = data["protagonist"]
         if protagonist:
             target = data["female_names"] if data["protagonist_gender"] == "Feminino" else data["male_names"]
@@ -1141,20 +1454,161 @@ class ReportEditor(QFrame):
         return data
 
     def save_report(self):
+        if self.ai is not None and self._dirty_fields:
+            QMessageBox.information(self,'Alterações Pendentes','Clique em Alterar abaixo do campo modificado antes de salvar.');return
+        if self.has_pending_names():
+            QMessageBox.information(self,"Nomes Pendentes","Clique em Aprovar Nomes antes de salvar."); return
+        if self.ai is not None and not self.ai.validar_salvamento(self): return
+        self.save_report_confirmed()
+
+    def save_report_confirmed(self):
         data = self.section_data()
+        # histórico de versões: guarda o conteúdo aprovado anterior se mudou
+        previous = [v for v in data.get("versions", []) if v.get("reason") == "Versão salva pelo usuário"]
+        snapshot = {key: data.get(key, "") for key in ("title", "summary", "terror", "ending", "narrative", "protagonist")}
+        if not previous or any(previous[-1].get(k, "") != v for k, v in snapshot.items()):
+            data["versions"].append(dict(snapshot, saved_at=now_text(), reason="Versão salva pelo usuário"))
         data["saved_at"] = now_text()
         self.section = dict(data)
         self.on_save(self.index - 1, data)
 
-    def microphone_not_connected(self, field_key):
-        labels = {"summary": "Resumo", "terror": "Partes de terror", "ending": "Final"}
-        QMessageBox.information(
-            self, "Microfone ainda não integrado",
-            f"O botão de microfone do campo {labels.get(field_key, field_key)} está posicionado. "
-            "A captura e a transcrição de voz ainda não foram conectadas.",
-        )
+    # ------------------------------------------------------------------
+    # Central de IA
+    # ------------------------------------------------------------------
+    def _characters_with_roles(self):
+        """Personagens com gênero e função (a função vem da ficha da IA)."""
+        roles = {c.get("nome"): c.get("funcao", "") for c in (self.section.get("characters") or []) if c.get("nome")}
+        result = [{"nome": n, "genero": "Feminino", "funcao": roles.get(n, "")} for n in self._names("Feminino")]
+        result += [{"nome": n, "genero": "Masculino", "funcao": roles.get(n, "")} for n in self._names("Masculino")]
+        protagonist = self.protagonist_edit.text().strip()
+        if protagonist:
+            gender=self.protagonist_gender.currentText()
+            result=[c for c in result if c["nome"]!=protagonist]
+            result.insert(0,{"nome":protagonist,"genero":gender,"funcao":roles.get(protagonist) or "protagonista"})
+        return result
+
+    def update_protagonist_header(self):
+        name=self.protagonist_edit.text().strip();age=self.age_edit.text().strip()
+        role=self.section.get('protagonist_profession','') or next((x.get('funcao','') for x in (self.section.get('characters') or []) if x.get('nome')==name),'')
+        if role.lower()=='protagonista':role=''
+        self.number_label.setText(f'RELATO {self.index:02d}'+(' — '+', '.join(x for x in (name,role) if x).upper() if name else '')+(f' — {age} ANOS' if age else ''))
+    def _refresh_story_status(self):
+        if hasattr(self,'story_change_badge'):
+            stamp=self.section.get('narrative_changed_at');self.story_change_label.setText('HISTÓRIA ALTERADA' if stamp else 'TEXTO NÃO ALTERADO');self.story_change_date.setText(rd.data_legivel(stamp) if stamp else '');self.story_change_icon.setVisible(bool(stamp));self.story_change_date.setVisible(bool(stamp));self.story_change_badge.setStyleSheet('QFrame#StoryChangeBadge{background:'+('#087a37' if stamp else '#29343e')+';border-radius:8px;} QFrame#StoryChangeBadge QLabel{background:transparent;color:'+('white' if stamp else '#9baab7')+';font-weight:bold;}')
+        words = len(re.findall(r"\w+", self.narrative_edit.toPlainText()))
+        if not words:
+            self.story_status.setText("Sem história completa: o teleprompter usará os três blocos da ficha.")
+            return
+        target = self.section.get("target_minutes")
+        parts = [f"{words} palavras"]
+        if target:
+            parts.append(f"meta do relato: {target} min")
+        issues = self.section.get("ia_revisao") or []
+        if issues:
+            parts.append(f"revisão da IA: {len(issues)} ponto(s) para conferir — "
+                         + "; ".join(f"{i.get('tipo')}: {i.get('trecho', '')[:60]}" for i in issues[:4]))
+        elif self.section.get("ia_geracoes"):
+            parts.append("revisão da IA: nenhum problema apontado")
+        self.story_status.setText("  ·  ".join(parts))
+
+    def apply_section(self, data):
+        """Preenche os campos com o resultado da IA (fica pendente de Salvar Relato)."""
+        self._loading = True
+        try:
+            previous=self.narrative_edit.toPlainText().strip()
+            self.section = dict(self.section, **data)
+            if previous and previous!=(data.get('narrative') or '').strip():self.section['narrative_changed_at']=now_text()
+            self.title_edit.setText(data.get("title", self.title_edit.text()))
+            self.summary_edit.setPlainText(data.get("summary", ""))
+            self.terror_edit.setPlainText(data.get("terror", ""))
+            self.ending_edit.setPlainText(data.get("ending", ""))
+            self.narrative_edit.setPlainText(data.get("narrative", "") or "")
+            self.protagonist_edit.setText(data.get("protagonist", ""))
+            self.age_edit.setText(str(data.get("age", "")))
+            self.protagonist_gender.setCurrentText(data.get("protagonist_gender", "Feminino"))
+            self.update_protagonist_header()
+            self._render_character_rows("Feminino", list(data.get("female_names", [])))
+            self._render_character_rows("Masculino", list(data.get("male_names", [])))
+            self.harmony_status.setText(data.get("harmony_status", "Aguardando verificação de harmonia"))
+        finally:
+            self._loading = False
+        self.section["saved_at"] = ""
+        self._approved_roster=data.get("approved_roster") or self.roster(); self.section["approved_roster"]=self._approved_roster
+        self._dirty_fields=set(self.section.get("pending_fields",[]))
+        self.refresh_name_approval()
+        self.refresh_alter()
+        self._refresh_story_status()
+        self.update_harmony()
+        self.on_changed()
+
+    def update_harmony(self):
+        ok=self.harmony_status.text()=="O RELATO ESTÁ HARMONIOSO"
+        checking=self.harmony_status.text().startswith("VERIFICANDO")
+        self.harmony_button.setText("✓  RELATO HARMONIOSO" if ok else "VERIFICANDO..." if checking else "CRIAR HARMONIA")
+        self.harmony_button.setProperty("ok",ok); self.harmony_button.style().unpolish(self.harmony_button); self.harmony_button.style().polish(self.harmony_button)
+        self.harmony_status.setStyleSheet("color:"+("#4ADE80;font-weight:bold" if ok else "#93C5FD" if checking else "#E5C27B"))
+        self.harmony_reload.setVisible(ok)
+
+    def set_ai_busy(self,busy):
+        for button in (self.recreate_button,self.title_button,self.harmony_button,self.names_button,self.story_button,self.harmony_reload,*self.edit_mics):
+            button.setEnabled(not busy)
+        if busy: self.approve_names_button.setEnabled(False)
+        else: self.refresh_name_approval()
+        for button in self.alter_buttons.values(): button.setEnabled(not busy)
+        if not busy and self._voz and not self._voz.active():
+            self._voz.idle(); self._voz.deleteLater(); self._voz=None
+
+    def prepare_story(self):
+        if self.ai is not None:
+            self.ai.historia(self)
+        else:
+            QMessageBox.information(self, "IA indisponível", "A Central de IA não está disponível.")
+
+    def voice_active(self):
+        return bool(self._voz and self._voz.active())
+
+    def stop_voice(self):
+        if self._voz: self._voz.cancel(); self._voz.deleteLater(); self._voz=None
+
+    def microphone_not_connected(self,field_key):
+        if self._voz and self._voz.active():
+            if self._voz.button is self.voice_controls[field_key][0] and self._voz.source is not None: self._voz.finish_capture()
+            return
+        if self.ai is None or self.ai.servico.ocupado or self.ai.servico.gravacao_ativa() or any(e.voice_active() for e in self.ai.pagina.report_editors if e is not self):
+            QMessageBox.information(self,"Microfone Ocupado","Encerre a tarefa ou gravação antes de editar por voz."); return
+        if self.has_pending_names():
+            QMessageBox.information(self,'Nomes Pendentes','Aprove os personagens antes da edição.');return
+        from voz_edicao_inline import VozInline
+        mic,status=self.voice_controls[field_key]
+        def send(text):
+            if not self.ai._iniciar_revisao(self,'voz_campo',field_key,text):
+                if self._voz: self._voz.idle(); self._voz=None
+        if self._voz: self._voz.deleteLater()
+        self._voz=VozInline(Path(__file__).resolve().parents[1],self,mic,status,send)
+        self._voz.start_capture()
+
+    def refresh_alter(self):
+        from ia.revisao_editor import signature
+        if not hasattr(self,'narrative_edit') or not hasattr(self,'harmony_status') or not hasattr(self,'compound_check'): return
+        ok=self.section.get('fields_ok_signature')==signature(self.section_data())
+        for key,b in self.alter_buttons.items():
+            b.setText({'summary':'RESUMO OK','terror':'TERROR OK','ending':'FINAL OK'}[key] if ok else 'ALTERAR')
+            b.setProperty('ok',ok);b.setProperty('dirty',key in self._dirty_fields); b.style().unpolish(b);b.style().polish(b)
+
+    def alter_field(self,field):
+        if self.ai is None: return
+        if self.voice_active() or self.ai.servico.ocupado or field not in self._dirty_fields: return
+        from ia.revisao_editor import signature,episode_signature
+        current=self.section_data()
+        if self._validated_voice==(signature(current),episode_signature(self.ai._projeto_atual())):
+            self.section['fields_ok_signature']=signature(current); self.refresh_alter(); self.ai.pagina.persist_draft('Seções verificadas.',[self.index-1]); return
+        instruction='O texto atual deste campo foi editado diretamente pelo usuário e é prioritário. Preserve sua intenção; adapte os demais campos e a narrativa existente apenas quando necessário.'
+        self.ai._iniciar_revisao(self,'manual',field,instruction)
 
     def prepare_recreate(self):
+        if self.ai is not None:
+            self.ai.recriar(self)
+            return
         current = self.section_data()
         prompt = (
             f"{self.master_prompt.strip()}\n\n"
@@ -1170,6 +1624,9 @@ class ReportEditor(QFrame):
         self.on_prompt(f"Recriar somente o Relato {self.index:02d}", prompt)
 
     def prepare_title_prompt(self):
+        if self.ai is not None:
+            self.ai.titulos(self)
+            return
         current = self.section_data()
         prompt = (
             f"{self.master_prompt.strip()}\n\n"
@@ -1180,6 +1637,9 @@ class ReportEditor(QFrame):
         self.on_prompt(f"Sugestões de título — Relato {self.index:02d}", prompt)
 
     def prepare_harmony_prompt(self):
+        if self.ai is not None:
+            self.ai.harmonia(self)
+            return
         current = self.section_data()
         versions = list(current.get("versions", []))
         versions.append({
@@ -1209,7 +1669,7 @@ class EpisodePage(QWidget):
         "1 hora", "1h20min", "1h30min", "1h40min", "1h45min", "1h50min", "2 horas", "2h30min",
     ]
 
-    def __init__(self, store, prompt_store, on_saved, on_back):
+    def __init__(self, store, prompt_store, on_saved, on_back, ai_service=None):
         super().__init__()
         self.store = store
         self.prompt_store = prompt_store
@@ -1218,8 +1678,12 @@ class EpisodePage(QWidget):
         self.project = None
         self.selected_prompt_id = ""
         self.report_editors = []
+        self.ai_buttons = []
+        # Central de IA: controlador dos botões de criação (None = sem IA)
+        self.ai = (ia_interface.EpisodioIA(self, ai_service, servicos_voz.PASTA_PROJETOS)
+                   if (IA_DISPONIVEL and ai_service is not None) else None)
 
-        self.stack = QStackedWidget()
+        self.stack = CurrentStack(); self.stack.currentChanged.connect(lambda _:self.stack.refresh_size())
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.addWidget(self.stack)
@@ -1227,7 +1691,12 @@ class EpisodePage(QWidget):
         self.stack.addWidget(self.setup_page)
         self.editor_page = self._build_editor_page()
         self.stack.addWidget(self.editor_page)
+        self.stack.currentChanged.connect(self._stack_policy)
         self.show_setup()
+        self._stack_policy(self.stack.currentIndex())
+
+    def _stack_policy(self,index):
+        self.stack.refresh_size()
 
     def _build_setup_page(self):
         page = QWidget()
@@ -1236,34 +1705,33 @@ class EpisodePage(QWidget):
         layout.setSpacing(px(13))
         heading = QHBoxLayout()
         title_box = QVBoxLayout()
-        title = QLabel("▣  CRIAR EPISÓDIO")
+        title = QLabel("CRIAR EPISÓDIO")
         title.setObjectName("PageTitle")
         subtitle = QLabel("Configure o tema, a quantidade de relatos e a duração do vídeo completo.")
         subtitle.setObjectName("Muted")
-        title_box.addWidget(title)
-        title_box.addWidget(subtitle)
-        heading.addLayout(title_box, 1)
-        badge = QLabel("NOVO EPISÓDIO")
-        badge.setObjectName("SelectedBadge")
-        heading.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+        title_line=QHBoxLayout(); title_line.addWidget(label_icon('plus',size=px(22))); title_line.addWidget(title)
+        badge = QLabel("NOVO EPISÓDIO"); badge.setObjectName("SelectedBadge"); title_line.addWidget(badge); title_line.addStretch()
+        title_box.addLayout(title_line); title_box.addWidget(subtitle); heading.addLayout(title_box,1)
         layout.addLayout(heading)
 
         theme_panel = Panel("TEMA DO EPISÓDIO")
         self.theme_input = QLineEdit()
         self.theme_input.setObjectName("EpisodeThemeInput")
-        self.theme_input.setPlaceholderText("Ex.: 4 relatos de trabalhadores noturnos")
+        self.theme_input.setPlaceholderText("Exemplo: Relatos de trabalhadores noturnos")
         theme_hint = QLabel("A IA utilizará este tema para desenvolver os relatos conforme o Prompt Mestre.")
         theme_hint.setObjectName("Muted")
         theme_panel.panel_layout.addWidget(self.theme_input)
         theme_panel.panel_layout.addWidget(theme_hint)
-        layout.addWidget(theme_panel)
+        theme_row=QHBoxLayout(); self.setup_theme_row=theme_row; theme_row.addWidget(theme_panel,2)
+        self.setup_meta=self.build_metadata_controls({},theme_row)
+        layout.addLayout(theme_row)
 
         options = QHBoxLayout()
         quantity_panel = Panel("QUANTIDADE DE RELATOS")
         self.quantity_combo = QComboBox()
         self.quantity_combo.setObjectName("EpisodeCombo")
         for count in range(1, 11):
-            self.quantity_combo.addItem(f"{count} relato" if count == 1 else f"{count} relatos", count)
+            self.quantity_combo.addItem(f"{count} Relato" if count == 1 else f"{count} Relatos", count)
         self.quantity_combo.setCurrentIndex(3)
         quantity_panel.panel_layout.addWidget(self.quantity_combo)
         options.addWidget(quantity_panel, 1)
@@ -1275,60 +1743,89 @@ class EpisodePage(QWidget):
         self.duration_combo.setCurrentText("1h30min")
         duration_panel.panel_layout.addWidget(self.duration_combo)
         options.addWidget(duration_panel, 1)
-        layout.addLayout(options)
 
         prompt_panel = Panel("PROMPT MESTRE")
-        prompt_header = QHBoxLayout()
+        prompt_header = QVBoxLayout()
         self.prompt_name_label = QLabel("Prompt Mestre")
         self.prompt_name_label.setObjectName("PromptSelectedName")
-        prompt_header.addWidget(self.prompt_name_label, 1)
+        self.prompt_name_label.setWordWrap(True)
+        prompt_header.addWidget(self.prompt_name_label)
         self.prompt_status_label = QLabel("Pendente de configuração")
         self.prompt_status_label.setObjectName("PromptPending")
         prompt_header.addWidget(self.prompt_status_label)
         prompt_panel.panel_layout.addLayout(prompt_header)
         prompt_desc = QLabel("Instruções originais preservadas e aplicadas à criação dos resumos e histórias.")
         prompt_desc.setObjectName("Muted")
+        prompt_desc.setWordWrap(True)
         prompt_panel.panel_layout.addWidget(prompt_desc)
         load_prompt = QPushButton("▤  Carregar Prompt")
         load_prompt.setObjectName("SmallRedButton")
         load_prompt.clicked.connect(self.load_prompt_dialog)
         prompt_panel.panel_layout.addWidget(load_prompt, 0, Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(prompt_panel)
-
-        layout.addStretch()
+        options.addWidget(prompt_panel,1)
+        if self.ai is not None:
+            options.addWidget(self.ai.criar_painel(),1)
+        for i in range(options.count()):
+            widget=options.itemAt(i).widget()
+            if widget: widget.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred); widget.layout().setAlignment(Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(options)
         bottom = QHBoxLayout()
         back = QPushButton("←  Voltar para Home")
         back.setObjectName("SecondaryButton")
         back.clicked.connect(self.on_back)
         bottom.addWidget(back)
-        bottom.addStretch()
-        create = QPushButton("✦  CRIAR ROTEIRO")
+        create = QPushButton("✦  PLANEJAR RELATOS")
         create.setObjectName("CreateEpisodeButton")
-        create.setMinimumHeight(px(52))
+        create.setMinimumHeight(px(36))
+        back.setMinimumHeight(px(36))
         create.clicked.connect(self.create_episode)
-        bottom.addWidget(create, 2)
+        self._setup_create=create;self.ai_buttons.append(create)
+        bottom.addWidget(create)
+        bottom.addStretch()
         layout.addLayout(bottom)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         return page
 
+    def build_metadata_controls(self,project,parent_layout):
+        panel=Panel(); panel.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Preferred); row=QHBoxLayout(); panel.panel_layout.addLayout(row); controls={}
+        for key,caption,symbol in [('episode_number','EPISÓDIO','list'),('volume','VOLUME','file'),('category','CATEGORIA','folder')]:
+            col=QVBoxLayout(); heading=QLabel(caption); heading.setWordWrap(True); heading_icon(col,heading,symbol,px(16))
+            if key=='category':
+                w=QComboBox(); w.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon); w.setMinimumContentsLength(12); w.addItems(['Não Selecionada',*CATEGORIAS_EPISODIO]); w.setCurrentText(project.get(key) or 'Não Selecionada')
+            else:
+                w=QLineEdit(str(project.get(key) or ''));w.setPlaceholderText('Número');w.setMaxLength(6)
+            w.setObjectName('EpisodeMeta_'+key); w.setFixedHeight(px(38)); col.addWidget(w);row.addLayout(col,1); controls[key]=w
+        parent_layout.addWidget(panel,2)
+        if not project:
+            b=QPushButton('Aplicar'); b.setObjectName('MetaApplyButton');panel.panel_layout.addWidget(b)
+            def validate():
+                try:self.read_metadata(controls)
+                except ValueError as e: QMessageBox.warning(self,'Dados do Episódio',str(e));return
+                b.setEnabled(False)
+            b.clicked.connect(validate);b.setEnabled(False)
+            for w in controls.values(): (w.currentTextChanged if isinstance(w,QComboBox) else w.textChanged).connect(lambda *_:b.setEnabled(True))
+        return controls
+    def read_metadata(self,controls):
+        cat=controls['category'].currentText()
+        return dict(episode_number=numeric_meta(controls['episode_number'].text()),volume=numeric_meta(controls['volume'].text()),category=cat if cat in CATEGORIAS_EPISODIO else '')
     def _build_editor_page(self):
         page = QWidget()
         outer = QVBoxLayout(page)
         outer.setContentsMargins(0, 0, 0, 0)
-        self.editor_scroll = QScrollArea()
-        self.editor_scroll.setWidgetResizable(True)
-        self.editor_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.editor_content = QWidget()
         self.editor_layout = QVBoxLayout(self.editor_content)
         self.editor_layout.setContentsMargins(px(22), px(16), px(22), px(18))
         self.editor_layout.setSpacing(px(12))
-        self.editor_scroll.setWidget(self.editor_content)
-        outer.addWidget(self.editor_scroll)
+        outer.addWidget(self.editor_content)
         return page
 
     def show_setup(self):
         self.project = None
         self.selected_prompt_id = self.prompt_store.default().get("id", "")
         self.theme_input.clear()
+        for key,w in self.setup_meta.items():
+            if key=='category':w.setCurrentIndex(0)
+            else:w.clear()
         self.quantity_combo.setCurrentIndex(3)
         self.duration_combo.setCurrentText("1h30min")
         self.refresh_prompt_card()
@@ -1363,6 +1860,8 @@ class EpisodePage(QWidget):
         count = int(self.quantity_combo.currentData())
         duration = self.duration_combo.currentText()
         project = self.store.new_project()
+        try: project.update(self.read_metadata(self.setup_meta))
+        except ValueError as e: QMessageBox.warning(self,'Dados do Episódio',str(e));return
         project.update({
             "title": theme,
             "theme": theme,
@@ -1388,6 +1887,12 @@ class EpisodePage(QWidget):
         self.load_project(project)
         self.on_saved(project)
         initial_prompt = self.build_initial_prompt(project)
+        if self.ai is not None and project.get("master_prompt", "").strip():
+            ok, msg = self.ai.servico.disponibilidade()
+            if ok or self.ai.servico.online:
+                self.ai.criar_relatos()
+                return
+            QMessageBox.warning(self, "IA indisponível", f"{msg}\n\nO episódio foi salvo; o prompt será exibido.")
         if not project.get("master_prompt", "").strip():
             QMessageBox.information(
                 self, "Episódio criado — Prompt Mestre pendente",
@@ -1423,7 +1928,9 @@ class EpisodePage(QWidget):
         self.stack.setCurrentWidget(self.editor_page)
 
     def _render_editor(self):
+        for editor in self.report_editors: editor.stop_voice()
         clear_layout(self.editor_layout)
+        self.ai_buttons=[self._setup_create] if hasattr(self,"_setup_create") else []
         self.report_editors = []
         project = self.project
         top = QHBoxLayout()
@@ -1441,28 +1948,26 @@ class EpisodePage(QWidget):
         back.clicked.connect(self.on_back)
         top.addWidget(back)
         self.editor_layout.addLayout(top)
-
+        panels=QHBoxLayout(); panels.setSpacing(px(10))
         summary_panel = Panel("TEMA DO EPISÓDIO")
-        theme_label = QLabel(project.get("theme", project.get("title", "")))
-        theme_label.setObjectName("EpisodeThemeDisplay")
-        theme_label.setWordWrap(True)
-        summary_panel.panel_layout.addWidget(theme_label)
-        meta = QHBoxLayout()
-        for label, value in [
-            ("QUANTIDADE DE RELATOS", str(len(project.get("sections", [])))),
-            ("DURAÇÃO COMPLETA", project.get("duration", "—")),
-            ("PROMPT MESTRE", project.get("prompt_name", "Prompt Mestre")),
-        ]:
-            block = QVBoxLayout()
-            cap = QLabel(label)
-            cap.setObjectName("Muted")
-            val = QLabel(value)
-            val.setObjectName("PlanningValueSmall")
-            block.addWidget(cap)
-            block.addWidget(val)
-            meta.addLayout(block, 1)
+        self.edit_theme=QLineEdit(project.get('title','')); self.edit_theme.setObjectName('EpisodeThemeInput'); summary_panel.panel_layout.addWidget(self.edit_theme)
+        meta=QHBoxLayout(); self.edit_count=QComboBox(); self.edit_duration=QComboBox(); self.edit_prompt=QComboBox()
+        for i in range(1,11):self.edit_count.addItem(f'{i} Relatos',i)
+        self.edit_count.setCurrentIndex(len(project.get('sections',[]))-1)
+        self.edit_duration.addItems(self.DURATIONS);self.edit_duration.setCurrentText(project.get('duration','1h30min'))
+        self.edit_prompt.addItem(project.get('prompt_name','Prompt Mestre'),project.get('prompt_id',''))
+        for prompt in self.prompt_store.all():
+            if prompt.get('id')!=project.get('prompt_id'):self.edit_prompt.addItem(prompt.get('name','Prompt Mestre'),prompt.get('id'))
+        for symbol,label,w in [('list','QUANTIDADE DE RELATOS',self.edit_count),('clock','DURAÇÃO COMPLETA',self.edit_duration),('file','PROMPT MESTRE',self.edit_prompt)]:
+            col=QVBoxLayout();heading_icon(col,QLabel(label),symbol,px(16));col.addWidget(w);meta.addLayout(col,1)
         summary_panel.panel_layout.addLayout(meta)
-        self.editor_layout.addWidget(summary_panel)
+        mdrow=QHBoxLayout();self.edit_meta=self.build_metadata_controls(project,mdrow);summary_panel.panel_layout.addLayout(mdrow)
+        self.apply_meta_button=QPushButton('Aplicar');self.apply_meta_button.setObjectName('MetaApplyButton');self.apply_meta_button.setEnabled(False); self.apply_meta_button.clicked.connect(self.edit_episode_details);summary_panel.panel_layout.addWidget(self.apply_meta_button)
+        for w in [self.edit_theme,self.edit_count,self.edit_duration,self.edit_prompt,*self.edit_meta.values()]:
+            (w.currentTextChanged if isinstance(w,QComboBox) else w.textChanged).connect(lambda *_:self.apply_meta_button.setEnabled(True))
+        panels.addWidget(summary_panel,1)
+        if self.ai is not None: panels.addWidget(self.ai.criar_painel(),1)
+        self.editor_layout.addLayout(panels)
 
         reports_title = QHBoxLayout()
         label = QLabel("RELATOS DO EPISÓDIO")
@@ -1476,10 +1981,45 @@ class EpisodePage(QWidget):
         for index, section in enumerate(project.get("sections", []), start=1):
             editor = ReportEditor(
                 section, index, project.get("theme", ""), project.get("master_prompt", ""),
-                self.save_report, self.open_prompt_action, self.refresh_planning,
+                self.save_report, self.open_prompt_action, self.refresh_planning, ai=self.ai,
             )
             self.report_editors.append(editor)
             self.editor_layout.addWidget(editor)
+
+        # ABERTURA E ENCERRAMENTO do episódio completo
+        opening_panel = Panel("ABERTURA E ENCERRAMENTO DO EPISÓDIO")
+        opening_head = QHBoxLayout()
+        opening_hint = QLabel("Textos do episódio inteiro (antes do primeiro relato e depois do último).")
+        opening_hint.setObjectName("Muted")
+        opening_head.addWidget(opening_hint, 1)
+        if self.ai is not None:
+            opening_ai = QPushButton("✦  Criar abertura e encerramento")
+            opening_ai.setObjectName("SmallRedButton")
+            opening_ai.clicked.connect(self.ai.abertura)
+            self.ai_buttons.append(opening_ai)
+            opening_head.addWidget(opening_ai)
+        opening_save = QPushButton("Salvar")
+        opening_save.setObjectName("SecondaryButton")
+        opening_save.clicked.connect(self.save_opening)
+        opening_head.addWidget(opening_save)
+        opening_panel.panel_layout.addLayout(opening_head)
+        opening_label = QLabel("ABERTURA")
+        opening_label.setObjectName("FieldLabel")
+        opening_panel.panel_layout.addWidget(opening_label)
+        self.opening_edit = QTextEdit()
+        self.opening_edit.setObjectName("ReportTextEdit")
+        self.opening_edit.setMinimumHeight(px(90))
+        self.opening_edit.setPlainText(project.get("opening", ""))
+        opening_panel.panel_layout.addWidget(self.opening_edit)
+        closing_label = QLabel("ENCERRAMENTO")
+        closing_label.setObjectName("FieldLabel")
+        opening_panel.panel_layout.addWidget(closing_label)
+        self.closing_edit = QTextEdit()
+        self.closing_edit.setObjectName("ReportTextEdit")
+        self.closing_edit.setMinimumHeight(px(80))
+        self.closing_edit.setPlainText(project.get("closing", ""))
+        opening_panel.panel_layout.addWidget(self.closing_edit)
+        self.editor_layout.addWidget(opening_panel)
 
         planning = Panel("PLANEJAMENTO DO EPISÓDIO")
         cards = QHBoxLayout()
@@ -1507,6 +2047,11 @@ class EpisodePage(QWidget):
         self.progress_description = QLabel("Preencha e salve cada relato para avançar no planejamento.")
         self.progress_description.setObjectName("Muted")
         planning.panel_layout.addWidget(self.progress_description)
+        # Etapa 3 do Prompt Mestre: relação de nomes necessários (+ velocidade de narração usada)
+        self.names_count_label = QLabel("")
+        self.names_count_label.setObjectName("Muted")
+        self.names_count_label.setWordWrap(True)
+        planning.panel_layout.addWidget(self.names_count_label)
         self.editor_layout.addWidget(planning)
 
         footer = QHBoxLayout()
@@ -1523,6 +2068,9 @@ class EpisodePage(QWidget):
         footer.addWidget(create_episode)
         self.editor_layout.addLayout(footer)
         self.refresh_planning()
+        if self.ai is not None:
+            self.ai.verificar_pendentes()
+            self.ai._atualizar_bloqueio()
 
     def _planning_card(self, icon_text, title_text, value_text, caption_text):
         card = QFrame()
@@ -1559,18 +2107,133 @@ class EpisodePage(QWidget):
             "Todos os relatos estão incluídos no planejamento." if completed == total
             else "Preencha e salve cada relato para avançar no planejamento."
         )
+        if hasattr(self, "names_count_label"):
+            male = sum(len(item.get("male_names", [])) for item in data)
+            female = sum(len(item.get("female_names", [])) for item in data)
+            words = sum(len(re.findall(r"\w+", item.get("narrative", "") or "")) for item in data)
+            speed = self.ai.descricao_ppm() if self.ai is not None else ""
+            self.names_count_label.setText(
+                f"RELAÇÃO DE NOMES: {male} masculino(s), {female} feminino(s), total {male + female}"
+                + (f"  ·  Histórias completas: {words} palavras" if words else "")
+                + (f"  ·  Velocidade de narração: {speed}" if speed else ""))
+
+    def _editor_busy(self):
+        return (self.ai and (self.ai.servico.ocupado or self.ai.servico.gravacao_ativa())) or any(e.voice_active() for e in self.report_editors)
+    def edit_episode_details(self):
+        if not self.project or self._editor_busy(): return
+        try: metadata=self.read_metadata(self.edit_meta)
+        except ValueError as e: QMessageBox.warning(self,'Dados do Episódio',str(e)); return
+        title=self.edit_theme.text().strip();total=self.edit_count.currentData();duration=self.edit_duration.currentText();pid=self.edit_prompt.currentData()
+        if not title:return
+        sections=[e.section_data() for e in self.report_editors]; old=len(sections)
+        changed_prompt=pid!=self.project.get('prompt_id'); changed_theme=title!=self.project.get('title'); changed_duration=duration!=self.project.get('duration')
+        if any(e.has_pending_names() for e in self.report_editors): QMessageBox.information(self,'Nomes Pendentes','Aprove os nomes primeiro.');return
+        removed=[]
+        if total<old:
+            names='\n'.join(x['title'] for x in sections[total:])
+            if QMessageBox.question(self,'Reduzir Relatos','Retirar os últimos relatos abaixo? Os textos serão arquivados e as mídias preservadas.\n'+names,QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+            removed=sections[total:];sections=sections[:total]
+        if changed_prompt or changed_theme:
+            if QMessageBox.question(self,'Alterar Episódio','Alterar tema ou Prompt Mestre e gerar novo planejamento para os relatos? As versões anteriores e gravações serão preservadas.',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+        while len(sections)<total: sections.append(self.store._normalize_section({},len(sections)+1))
+        if removed:self.project.setdefault('archived_sections',[]).extend(removed)
+        self.project.update(metadata,title=title,theme=title,sections=sections,duration=duration,duration_minutes=duration_minutes(duration),report_count=total,opening=self.opening_edit.toPlainText(),closing=self.closing_edit.toPlainText())
+        if changed_prompt:
+            prompt=self.prompt_store.get(pid) or {};self.project.update(prompt_id=pid,prompt_name=prompt.get('name','Prompt Mestre'),master_prompt=prompt.get('content',''))
+        structural=old!=total or changed_prompt or changed_theme or changed_duration
+        if structural:self.project['status']='Em desenvolvimento'
+        if structural and self.ai:
+            for sec,m in zip(sections,ia_roteirista.distribuir_minutos(self.project['duration_minutes'],total)):sec['target_minutes']=m
+        self._merge_recordings();self.project=self.store.save(self.project);self._render_editor();self.on_saved(self.project)
+        if self.ai and (changed_prompt or changed_theme):self.ai.criar_relatos()
+        elif self.ai and total>old:self.ai.criar_relatos(list(range(old,total)))
+    def delete_single_report(self,editor):
+        if self._editor_busy() or len(self.report_editors)<=1:
+            QMessageBox.information(self,'Excluir Relato','Encerre as tarefas e mantenha pelo menos um relato.');return
+        sections=[e.section_data() for e in self.report_editors];idx=editor.index-1
+        if QMessageBox.question(self,'Excluir Relato',f"Retirar {sections[idx]['title']}? O relato será arquivado e as gravações serão preservadas.",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
+        self.project.setdefault('archived_sections',[]).append(sections.pop(idx));self.project.update(sections=sections,report_count=len(sections),status='Em desenvolvimento',opening=self.opening_edit.toPlainText(),closing=self.closing_edit.toPlainText())
+        if self.ai:
+            for sec,m in zip(sections,ia_roteirista.distribuir_minutos(self.project['duration_minutes'],len(sections))):sec['target_minutes']=m
+        self._merge_recordings();self.project=self.store.save(self.project);self._render_editor();self.on_saved(self.project)
+
+    def _merge_recordings(self):
+        if self.project:
+            current=self.store.get(self.project.get("id"))
+            if current: self.project["recordings"]=current.get("recordings",[])
+
+    def persist_on_leave(self):
+        for editor in self.report_editors: editor.stop_voice()
+        if not self.project or not self.report_editors or (self.ai and (self.ai.servico.ocupado or self.ai.servico.gravacao_ativa())): return
+        previous=self.store.get(self.project.get("id"))
+        if not previous: return
+        data=[e.section_data() for e in self.report_editors]
+        candidate=dict(self.project,sections=data,opening=self.opening_edit.toPlainText(),closing=self.closing_edit.toPlainText())
+        if rd.dados_editoriais(candidate)!=rd.dados_editoriais(previous) or any(x.get("approved_roster")!=y.get("approved_roster") for x,y in zip(data,previous.get("sections",[]))):
+            candidate["status"]="Em desenvolvimento"; candidate["updated_at"]=now_text(); candidate["recordings"]=previous.get("recordings",[])
+            self.project=self.store.save(candidate)
 
     def save_report(self, index, data):
         if not self.project or not (0 <= index < len(self.project.get("sections", []))):
             return
+        self._merge_recordings()
         self.project["sections"][index] = data
         self.project["updated_at"] = now_text()
         self.project["status"] = "Em desenvolvimento"
         self.project = self.store.save(self.project)
         self.on_saved(self.project)
+        if IA_DISPONIVEL:
+            # gancho da próxima etapa (IA visual): pedido pendente de 3+ imagens 16:9 deste relato
+            ia_eventos.registrar_pedido_visual(self.store.directory, self.project, data)
+            ia_eventos.emitir("relato_salvo", projeto=self.project, secao=data)
         self.episode_save_status.setText(f"Relato {index + 1} salvo em {data.get('saved_at', now_text())}.")
         self.refresh_planning()
         QMessageBox.information(self, "Relato salvo", f"Relato {index + 1} salvo com sucesso.")
+
+    def persist_draft(self, message, indices=None):
+        """Grava o que a IA acabou de produzir nos relatos indicados (rascunho: o
+        relato volta a "não salvo" até você revisar e clicar em Salvar Relato; o
+        conteúdo anterior fica no histórico de versões). Os demais relatos não mudam."""
+        if not self.project:
+            return
+        for index, editor in enumerate(self.report_editors):
+            if indices is not None and index not in indices:
+                continue
+            self.project["sections"][index] = editor.section_data()
+        self.project["updated_at"] = now_text()
+        self.project["status"]="Em desenvolvimento"
+        self._merge_recordings()
+        self.project = self.store.save(self.project)
+        self.on_saved(self.project)
+        self.episode_save_status.setText(message)
+        self.refresh_planning()
+
+    def show_names_count(self, count):
+        self.refresh_planning()
+
+    def apply_opening(self, opening, closing):
+        if self.opening_edit.toPlainText().strip() or self.closing_edit.toPlainText().strip():
+            answer = QMessageBox.question(
+                self, "Abertura e encerramento", "Substituir a abertura e o encerramento atuais pelos novos?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.opening_edit.setPlainText(opening)
+        self.closing_edit.setPlainText(closing)
+        self.episode_save_status.setText("Abertura e encerramento criados — clique em Salvar para guardar.")
+
+    def save_opening(self):
+        if not self.project:
+            return
+        old_opening=(self.project.get("opening",""),self.project.get("closing",""))
+        self.project["opening"] = self.opening_edit.toPlainText().strip()
+        self.project["closing"] = self.closing_edit.toPlainText().strip()
+        if old_opening!=(self.project["opening"],self.project["closing"]): self.project["status"]="Em desenvolvimento"
+        self._merge_recordings()
+        self.project["updated_at"] = now_text()
+        self.project = self.store.save(self.project)
+        self.on_saved(self.project)
+        self.episode_save_status.setText(f"Abertura e encerramento salvos em {self.project['updated_at']}.")
 
     def save_episode(self):
         if not self.project:
@@ -1579,6 +2242,7 @@ class EpisodePage(QWidget):
             self.project["sections"][index] = editor.section_data()
         self.project["updated_at"] = now_text()
         self.project["status"] = "Em desenvolvimento"
+        self._merge_recordings()
         self.project = self.store.save(self.project)
         self.on_saved(self.project)
         self.episode_save_status.setText(f"Episódio salvo em {self.project['updated_at']}.")
@@ -1590,6 +2254,9 @@ class EpisodePage(QWidget):
             return
         missing = []
         for index, editor in enumerate(self.report_editors, start=1):
+            if editor._dirty_fields: missing.append(f"Relato {index}: aplique as alterações pendentes.")
+            if editor.has_pending_names():
+                missing.append(f"Relato {index}: aprove os nomes antes de finalizar.")
             data = editor.section_data()
             required = [data.get("title"), data.get("summary"), data.get("terror"), data.get("ending")]
             if not all(value and value.strip() for value in required):
@@ -1602,32 +2269,37 @@ class EpisodePage(QWidget):
                 "Para criar o episódio, finalize e salve cada relato:\n\n" + "\n".join(missing),
             )
             return
+        without_story = [f"Relato {i}" for i, e in enumerate(self.report_editors, start=1)
+                         if not e.section_data().get("narrative")]
+        if without_story and self.ai is not None:
+            answer = QMessageBox.question(
+                self, "Relatos sem história completa",
+                "Estes relatos ainda não têm a HISTÓRIA COMPLETA: " + ", ".join(without_story) + ".\n\n"
+                "Se continuar, o teleprompter lerá a ficha (Resumo + Partes de terror + Final) desses relatos. "
+                "Continuar mesmo assim?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.project["opening"] = self.opening_edit.toPlainText().strip()
+        self.project["closing"] = self.closing_edit.toPlainText().strip()
         for index, editor in enumerate(self.report_editors):
             self.project["sections"][index] = editor.section_data()
         self.project["status"] = "Pronto para gravar"
         self.project["updated_at"] = now_text()
+        self._merge_recordings()
         self.project = self.store.save(self.project)
         self.on_saved(self.project)
         self.episode_save_status.setText(f"Episódio criado em {self.project['updated_at']} — pronto para gravar.")
-        QMessageBox.information(
-            self, "Episódio criado",
-            "O episódio foi criado e salvo na Home. Você já pode carregá-lo na aba Gravação.",
-        )
         self.refresh_planning()
+        win=self.window();rec=getattr(win,'recording_page',None)
+        if rec is not None and not getattr(rec,'session',None):
+            win.navigate('Gravação');rec.set_project(self.project)
+            if hasattr(rec,'select_non_story_stage'):rec.select_non_story_stage(0)
+        else: QMessageBox.information(self,'Episódio Criado','Episódio salvo. Encerre a gravação atual para carregar este projeto.')
 
     def delete_episode(self):
-        if not self.project:
-            return
-        answer = QMessageBox.question(
-            self, "Apagar episódio",
-            f"Deseja realmente apagar o episódio '{self.project.get('title', '')}'? Esta ação remove o projeto e suas referências locais.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer == QMessageBox.StandardButton.Yes:
-            self.store.delete(self.project.get("id"))
-            self.on_saved(None)
-            self.on_back()
+        if self.project and hasattr(self.window(),'delete_project_confirmed'):
+            self.window().delete_project_confirmed(self.project.get('id'))
 
 
 
@@ -1640,9 +2312,7 @@ class StorySelectButton(QPushButton):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(px(10), px(7), px(10), px(7))
         layout.setSpacing(px(9))
-        icon = QLabel("▤")
-        icon.setObjectName("StoryIcon")
-        layout.addWidget(icon)
+        layout.addWidget(label_icon("file",size=px(22)))
         texts = QVBoxLayout()
         texts.setSpacing(px(2))
         name = QLabel(title)
@@ -1739,6 +2409,10 @@ class LoadProjectDialog(QDialog):
         item = self.list_widget.currentItem()
         return item.data(Qt.ItemDataRole.UserRole) if item else None
 
+
+def camera_caption():
+    q=QSettings()
+    return f"{q.value('camera/aspect','16:9')} | {q.value('camera/resolution','1080p')} | {q.value('camera/fps','60')} FPS • Captura real ainda não conectada"
 
 class RecordingPage(QWidget):
     def __init__(self, store):
@@ -1844,29 +2518,42 @@ class RecordingPage(QWidget):
         content_layout = QVBoxLayout(self)
         content_layout.setContentsMargins(px(22), px(14), px(22), px(16))
         content_layout.setSpacing(px(12))
+        content_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.content = self
 
-        title = QLabel("▣  Estúdio de Gravação")
+        title = QLabel("Estúdio de Gravação")
         title.setObjectName("PageTitle")
-        content_layout.addWidget(title)
+        heading_icon(content_layout,title,"mic",px(24))
 
         top = QHBoxLayout()
         top.setSpacing(px(12))
 
         # CÂMERA / MINI-PLAYER
         camera = Panel()
-        camera.setMinimumHeight(px(270))
+        camera.setMinimumHeight(px(0))
         # largura proporcional (sem mínimo imposto pelo conteúdo): evita
         # barra de rolagem horizontal em monitores menores
-        camera.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        camera.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         camera_header = QHBoxLayout()
         camera_label = QLabel("Câmera — Pré-visualização")
         camera_label.setObjectName("CameraBadge")
+        camera_header.addWidget(label_icon("video",size=px(18)))
         camera_header.addWidget(camera_label)
         camera_header.addStretch()
         self.camera_status = QLabel("AGUARDANDO CÂMERA")
         self.camera_status.setObjectName("WaitingBadge")
         camera_header.addWidget(self.camera_status)
+        camera_config=QPushButton();camera_config.icon_only('gear');camera_config.setToolTip('Configurar Câmera');camera_config.setFixedSize(px(32),px(32))
+        def camera_options():
+            settings=QSettings(); dialog=QDialog(self);dialog.setWindowTitle('Configurar Câmera');form=QFormLayout(dialog)
+            fields=[]
+            for key,label,values,default in [('aspect','Proporção',['16:9','4:3','9:16'],'16:9'),('resolution','Resolução',['1080p','720p','2160p'],'1080p'),('fps','Quadros por segundo',['30','60'],'60')]:
+                combo=QComboBox();combo.addItems(values);combo.setCurrentText(settings.value('camera/'+key,default));form.addRow(label,combo);fields.append((key,combo))
+            ok=QPushButton('Aplicar');ok.clicked.connect(dialog.accept);form.addRow(ok)
+            if dialog.exec()==QDialog.DialogCode.Accepted:
+                for key,combo in fields:settings.setValue('camera/'+key,combo.currentText())
+                self.camera_bottom_label.setText(' | '.join(c.currentText() for _,c in fields)+' FPS • Captura real ainda não conectada')
+        camera_config.clicked.connect(camera_options);camera_header.addWidget(camera_config)
         self.back_to_camera_button = QPushButton("←  Voltar para Câmera")
         self.back_to_camera_button.setObjectName("SecondaryButton")
         self.back_to_camera_button.setVisible(False)
@@ -1876,17 +2563,19 @@ class RecordingPage(QWidget):
 
         self.camera_stack = QStackedWidget()
         self.camera_stack.setMinimumHeight(px(205))
+        self.camera_stack.setMaximumHeight(px(300))
+        self.camera_stack.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
         self.camera_preview = QFrame()
         self.camera_preview.setObjectName("CameraPreview")
         preview_layout = QVBoxLayout(self.camera_preview)
         preview_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        preview_icon = QLabel("▣")
+        preview_icon = label_icon("video",size=px(48))
         preview_icon.setObjectName("PreviewIcon")
         preview_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         preview_text = QLabel("CÂMERA — AGUARDANDO CONEXÃO")
         preview_text.setObjectName("PreviewText")
         preview_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        preview_layout.addWidget(preview_icon)
+        preview_layout.addWidget(preview_icon,0,Qt.AlignmentFlag.AlignHCenter)
         preview_layout.addWidget(preview_text)
         self.camera_stack.addWidget(self.camera_preview)
 
@@ -1903,10 +2592,10 @@ class RecordingPage(QWidget):
         else:
             self.video_widget = None
 
-        camera.panel_layout.addWidget(self.camera_stack, 1)
+        camera.panel_layout.addWidget(self.camera_stack, 0)
         camera_bottom = QHBoxLayout()
-        self.camera_bottom_label = QLabel("16:9   |   1080p   |   30 fps   •   Captura real ainda não conectada")
-        self.camera_bottom_label.setObjectName("Muted")
+        self.camera_bottom_label = QLabel(camera_caption())
+        self.camera_bottom_label.setObjectName("Muted");self.camera_bottom_label.setWordWrap(True);self.camera_bottom_label.setMinimumHeight(px(35));self.camera_bottom_label.setStyleSheet("background:#26333e;padding:5px;border-radius:4px;")
         camera_bottom.addWidget(self.camera_bottom_label, 1)
         self.player_controls = QWidget()
         player_controls_layout = QHBoxLayout(self.player_controls)
@@ -1935,12 +2624,14 @@ class RecordingPage(QWidget):
         camera.panel_layout.addLayout(camera_bottom)
 
         # ÁUDIO
-        audio = Panel("Áudio")
-        audio.setFixedWidth(px(190))
-        audio.setMinimumHeight(px(270))
+        audio = Panel()
+        audio_title=QLabel("Áudio"); audio_title.setObjectName("PanelTitle"); audio_header=QHBoxLayout();audio_header.addWidget(label_icon('headphones'));audio_header.addWidget(audio_title,1);audio.panel_layout.addLayout(audio_header)
+        audio.setFixedWidth(px(235))
+        audio.setMinimumHeight(0)
         self.audio_device_label = QLabel("Aguardando dispositivo")
         self.audio_device_label.setObjectName("Muted")
         self.audio_device_label.setWordWrap(True)
+        self.audio_device_label.setMinimumHeight(px(40))
         self.audio_device_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         audio.panel_layout.addWidget(self.audio_device_label)
 
@@ -1962,7 +2653,7 @@ class RecordingPage(QWidget):
                 segments.append(segment)
             self.meter_columns.append(segments)
             meter_layout.addWidget(column, 1)
-        audio.panel_layout.addWidget(meter, 1)
+        audio.panel_layout.addWidget(meter, 0)
         self.audio_status_label = QLabel("●  Sem sinal de áudio")
         self.audio_status_label.setObjectName("Muted")
         self.audio_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1976,7 +2667,7 @@ class RecordingPage(QWidget):
         self.audio_level_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.audio_level_label.setWordWrap(True)
         self.audio_level_label.setFixedHeight(px(36))
-        audio.panel_layout.addWidget(self.audio_level_label)
+        self.audio_level_label.hide()
         # Modo de detecção de voz + calibração do ruído (Fase F)
         mode_row = QHBoxLayout()
         mode_row.setSpacing(px(4))
@@ -1985,7 +2676,7 @@ class RecordingPage(QWidget):
             "Sensibilidade da detecção de voz (indicadores e acompanhamento visual).\n"
             "Não altera o áudio gravado nem o reconhecimento usado na montagem.")
         for key, cfg in servicos_voz.AudioEngine.MODOS_DETECCAO.items():
-            self.voice_mode_combo.addItem(cfg["rotulo"], key)
+            if key==self.engine.detection_mode or "suave" not in cfg["rotulo"].lower(): self.voice_mode_combo.addItem(cfg["rotulo"], key)
         index = self.voice_mode_combo.findData(self.engine.detection_mode)
         self.voice_mode_combo.setCurrentIndex(max(0, index))
         self.voice_mode_combo.currentIndexChanged.connect(self.change_voice_mode)
@@ -2001,14 +2692,15 @@ class RecordingPage(QWidget):
         configure_mic.setObjectName("SmallRedButton")
         configure_mic.setCursor(Qt.CursorShape.PointingHandCursor)
         configure_mic.clicked.connect(self.configure_microphone)
-        audio.panel_layout.addWidget(configure_mic)
+        configure_mic.icon_only("gear");configure_mic.setToolTip("Configurar Microfone");configure_mic.setFixedSize(px(32),px(32));audio_header.addWidget(configure_mic)
 
         # HISTÓRIAS DO PROJETO
         stories = Panel()
         stories.setMinimumWidth(px(330))
         stories.setMinimumHeight(px(270))
         stories_header = QHBoxLayout()
-        stories_title = QLabel("▤  Histórias da Sessão")
+        stories_title = QLabel("Histórias da Sessão")
+        stories_header.addWidget(label_icon("file",size=px(18)))
         stories_title.setObjectName("PanelTitle")
         stories_header.addWidget(stories_title, 1)
         load_project = QPushButton("▰  Carregar Projeto")
@@ -2025,10 +2717,13 @@ class RecordingPage(QWidget):
         self.story_list_layout.setSpacing(px(7))
         self.story_list_layout.addStretch()
         stories.panel_layout.addWidget(self.story_list_widget, 1)
+        for panel in (camera,audio,stories):
+            panel.setSizePolicy(panel.sizePolicy().horizontalPolicy(),QSizePolicy.Policy.Maximum)
         top.addWidget(camera, 5)
-        top.addWidget(audio, 1.25)
-        top.addWidget(stories, 3.1)
-        content_layout.addLayout(top, 5)
+        top.addWidget(audio, 1)
+        top.addWidget(stories, 3)
+        content_layout.addLayout(top, 0)
+        top.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         # ESTRUTURA DA GRAVAÇÃO
         stages_panel = Panel("Estrutura da Gravação")
@@ -2042,7 +2737,8 @@ class RecordingPage(QWidget):
         reading = Panel()
         reading.setMinimumHeight(px(TELEPROMPTER_ALTURA_MINIMA))  # altura: fit_to_viewport / alça manual
         reading_header = QHBoxLayout()
-        reading_title = QLabel("▤  Teleprompter — aguardando projeto")
+        reading_title = QLabel("Teleprompter — aguardando projeto")
+        reading_header.addWidget(label_icon("file",size=px(18)))
         reading_title.setObjectName("PanelTitle")
         self.reading_title = reading_title
         self.paragraph_counter = QLabel("Parágrafo 0 de 0")
@@ -2201,7 +2897,8 @@ class RecordingPage(QWidget):
         self.session_status_label = QLabel("")
         self.session_status_label.setObjectName("Muted")
         self.session_status_label.setWordWrap(True)
-        controls.addWidget(self.session_status_label, 8)
+        content_layout.addWidget(self.session_status_label)
+        controls.addStretch(1)
         start = QPushButton("◉  Iniciar Gravação")
         start.setObjectName("PrimaryButton")
         start.setMinimumHeight(px(58))
@@ -2230,6 +2927,7 @@ class RecordingPage(QWidget):
         controls.addWidget(pause, 4)
         controls.addWidget(finish, 4)
         controls.addWidget(reset, 3)
+        controls.addStretch(1)
         content_layout.addLayout(controls)
 
         self.update_microphone_label()
@@ -2325,13 +3023,13 @@ class RecordingPage(QWidget):
             button.setMinimumHeight(px(68))
             button_layout = QVBoxLayout(button)
             button_layout.setContentsMargins(px(4), px(4), px(4), px(4))
-            main_line = QLabel(f"{icon}  {name}")
+            main_line = QLabel(name)
             main_line.setObjectName("StageMain")
             main_line.setAlignment(Qt.AlignmentFlag.AlignCenter)
             detail_line = QLabel(detail)
             detail_line.setObjectName("StageDetail")
             detail_line.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            button_layout.addWidget(main_line)
+            main_row=QHBoxLayout();main_row.setContentsMargins(0,0,0,0);main_row.addWidget(label_icon("play" if icon=="▶" else "flag" if icon=="⚑" else "file",size=px(14)));main_row.addWidget(main_line,1);button_layout.addLayout(main_row)
             button_layout.addWidget(detail_line)
             if section_index is not None:
                 button.clicked.connect(lambda checked=False, i=section_index: self.select_section(i))
@@ -2912,7 +3610,7 @@ class RecordingPage(QWidget):
             self.teleprompter.setPlainText("Este projeto ainda não possui relatos.")
             self.paragraph_counter.setText("Parágrafo 0 de 0")
             return
-        self.reading_title.setText(f"▤  Teleprompter — {section.get('title', 'Relato')}")
+        self.reading_title.setText(f"Teleprompter — {section.get('title', 'Relato')}")
         if not tokens:
             self.teleprompter.setHtml(
                 "<div style='color:#AAB5C0;text-align:center;padding:35px;'>"
@@ -3438,7 +4136,7 @@ class RecordingPage(QWidget):
             self.player.stop()
         self.camera_stack.setCurrentIndex(0)
         self.player_controls.setVisible(False)
-        self.camera_bottom_label.setText("16:9   |   1080p   |   30 fps   •   Captura real ainda não conectada")
+        self.camera_bottom_label.setText(camera_caption())
         self.camera_status.setText("AGUARDANDO CÂMERA")
         self.camera_status.setObjectName("WaitingBadge")
         self.camera_status.style().unpolish(self.camera_status)
@@ -4499,7 +5197,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.store = store
         self.prompt_store = PromptStore(store.directory)
-        self.setWindowTitle("ARQUIVO RESTRITO — Fábrica de Vídeos")
+        self.setWindowTitle("ARQUIVO RESTRITO — Fábrica de Vídeos | R3.2")
         self.resize(px(1600), px(900))
         self.setMinimumSize(px(1100), px(700))
 
@@ -4513,9 +5211,10 @@ class MainWindow(QMainWindow):
         right_column = QVBoxLayout()
         right_column.setContentsMargins(0, 0, 0, 0)
         right_column.setSpacing(0)
-        self.main_scroll = QScrollArea()
+        self.main_scroll = SmoothScroll()
         self.main_scroll.setObjectName("MainScroll")
-        self.main_scroll.setWidgetResizable(True)
+        self.main_scroll.setWidgetResizable(False)
+        self.main_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.main_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.main_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         main_content = QWidget()
@@ -4523,6 +5222,7 @@ class MainWindow(QMainWindow):
         main_layout = QVBoxLayout(main_content)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
+        main_layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self.main_scroll.setWidget(main_content)
 
         header = QFrame()
@@ -4550,18 +5250,29 @@ class MainWindow(QMainWindow):
 
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
+        self.sidebar=sidebar
         sidebar.setFixedWidth(px(255))
         self.sidebar_layout = QVBoxLayout(sidebar)
         self.sidebar_layout.setContentsMargins(px(9), px(18), px(9), px(15))
         self.sidebar_layout.setSpacing(px(9))
-
-        self.pages = QStackedWidget()
+        self.sidebar_toggle=QPushButton(); self.sidebar_toggle.icon_only("left"); self.sidebar_toggle.setFixedSize(px(35),px(32)); self.sidebar_toggle.setToolTip("Recolher Menu"); self.sidebar_toggle.clicked.connect(self.toggle_sidebar)
+        self.sidebar_layout.addWidget(self.sidebar_toggle,0,Qt.AlignmentFlag.AlignRight)
+        self.sidebar_compact=False
+        self.pages = CurrentStack()
         self.pages.setObjectName("ContentArea")
         self.navigation_buttons = []
         self.page_indices = {}
 
         self.home_page = ProjectHomePage(self.store, self.open_project, self.new_project)
-        self.episode_page = EpisodePage(self.store, self.prompt_store, self.editor_saved, self.show_home)
+        self.ai_service = None
+        if IA_DISPONIVEL:
+            # a IA nunca concorre com uma gravação ativa do Estúdio Inteligente
+            self.ai_service = ServicoIA(self.store.directory,
+                                        gravacao_ativa=lambda: getattr(getattr(self, "recording_page", None),
+                                                                       "session", None) is not None,
+                                        parent=self)
+        self.episode_page = EpisodePage(self.store, self.prompt_store, self.editor_saved, self.show_home,
+                                        ai_service=self.ai_service)
         self.recording_page = RecordingPage(self.store)
         self.prompts_page = PromptLibraryPage(self.prompt_store)
 
@@ -4580,15 +5291,23 @@ class MainWindow(QMainWindow):
         sidebar_scroll.setWidgetResizable(True)
         sidebar_scroll.setFrameShape(QFrame.Shape.NoFrame)
         sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.sidebar_scroll=sidebar_scroll
         sidebar_scroll.setFixedWidth(px(255))
         sidebar_scroll.setWidget(sidebar)
         root_layout.addWidget(sidebar_scroll)
 
-        main_layout.addWidget(self.pages, 1)
+        main_layout.addWidget(self.pages, 0)
+        main_layout.addStretch(1)
+        main_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         right_column.addWidget(self.main_scroll, 1)
         root_layout.addLayout(right_column, 1)
         self.recording_page.outer_scroll = self.main_scroll
         self.main_scroll.viewport().installEventFilter(self)
+        self._layout_timer=QTimer(self); self._layout_timer.setSingleShot(True); self._layout_timer.setInterval(40); self._layout_timer.timeout.connect(self._fit_active_layout)
+        self.pages.installEventFilter(self)
+        self.episode_page.stack.installEventFilter(self)
+        QApplication.instance().installEventFilter(self)
+        self.episode_page.stack.currentChanged.connect(lambda _: self._layout_timer.start())
         self.pages.currentChanged.connect(self._update_page_policies)
         self._update_page_policies(self.pages.currentIndex())
 
@@ -4606,36 +5325,85 @@ class MainWindow(QMainWindow):
         footer_layout.addStretch()
         right_column.addWidget(footer)
         self.show_home()
+        if QSettings().value("interface/menu_compacto",False,type=bool): self.toggle_sidebar()
 
-    def _update_page_policies(self, current):
-        """Só a página visível define a altura da área rolável: a altura da
-        Gravação não força rolagem nas outras páginas."""
-        for index in range(self.pages.count()):
-            page = self.pages.widget(index)
-            policy = QSizePolicy.Policy.Preferred if index == current else QSizePolicy.Policy.Ignored
-            page.setSizePolicy(policy, policy)
+    def toggle_sidebar(self):
+        self.sidebar_compact=not self.sidebar_compact
+        target=px(60 if self.sidebar_compact else 255)
+        for name,button in self.navigation_buttons:
+            button.setProperty("compact",self.sidebar_compact)
+            button.setMinimumWidth(0)
+            if self.sidebar_compact: button.icon_only(button._nav_icon)
+            else: button.setText(name); button.setIcon(ui_icon(button._nav_icon))
+            button.setToolTip(name); button.style().unpolish(button); button.style().polish(button)
+        self.sidebar_toggle.icon_only("right" if self.sidebar_compact else "left")
+        self.sidebar_toggle.setToolTip("Expandir Menu" if self.sidebar_compact else "Recolher Menu")
+        # Animate both widths as one value; header already follows viewport resize.
+        old=self.sidebar_scroll.width()
+        if hasattr(self,"_menu_anim"): self._menu_anim.stop()
+        from PySide6.QtCore import QVariantAnimation
+        self._menu_anim=QVariantAnimation(self); self._menu_anim.setStartValue(old); self._menu_anim.setEndValue(target); self._menu_anim.setDuration(160); self._menu_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        def resize_menu(w):
+            self.sidebar.setFixedWidth(int(w)); self.sidebar_scroll.setFixedWidth(int(w))
+            if hasattr(self,"_layout_timer"): self._layout_timer.start()
+        self._menu_anim.valueChanged.connect(resize_menu); self._menu_anim.finished.connect(lambda: self._layout_timer.start()); self._menu_anim.start(); QSettings().setValue("interface/menu_compacto",self.sidebar_compact)
+
+    def _fit_active_layout(self):
+        if getattr(self,'_fitting_active',False):return
+        page=self.pages.currentWidget()
+        if page is None:return
+        self._fitting_active=True
+        try:
+            viewport=self.main_scroll.viewport();content=self.main_scroll.widget()
+            width=max(1,viewport.width())
+            # A largura atual, após abrir/recolher o menu, vem antes da altura.
+            if content.width()!=width:content.resize(width,content.height())
+            if self.pages.width()!=width:self.pages.resize(width,self.pages.height())
+            if page is self.episode_page:
+                self.episode_page.setup_theme_row.setDirection(QHBoxLayout.Direction.LeftToRight if width>=px(1250) else QHBoxLayout.Direction.TopToBottom)
+                self.episode_page.stack.fit_height(width)
+            h=self.pages.fit_height(width)
+            target=max(viewport.height(),self.header.height()+h)
+            if content.size()!=QSize(width,target):content.resize(width,target)
+            content.layout().activate()
+            self.pages.layout().activate()
+            # A barra resulta da altura física do conteúdo; quando cabe, o range é zero.
+        finally:self._fitting_active=False
+
+    def _update_page_policies(self,current):
+        self.pages.refresh_size()
         self.main_scroll.verticalScrollBar().setValue(0)
+        if hasattr(self,'_layout_timer'):self._layout_timer.start()
 
     def eventFilter(self, watched, event):
         try:
-            if watched is self.main_scroll.viewport() and event.type() == QEvent.Type.Resize:
-                aspect = getattr(self, "_header_aspect", None)
-                if aspect:
-                    self.header.setFixedHeight(max(px(60), int(event.size().width() * aspect)))
+            kind=event.type()
+            if watched is self.main_scroll.viewport() and kind==QEvent.Type.Resize:
+                aspect=getattr(self,'_header_aspect',None)
+                if aspect:self.header.setFixedHeight(max(px(60),int(event.size().width()*aspect)))
                 self.recording_page.fit_to_viewport(event.size().height())
-        except (AttributeError, RuntimeError):
-            pass
-        return super().eventFilter(watched, event)
+                if hasattr(self,'_layout_timer'):self._layout_timer.start()
+            elif kind==QEvent.Type.LayoutRequest and isinstance(watched,QWidget) and hasattr(self,'_layout_timer'):
+                page=self.pages.currentWidget()
+                if not getattr(self,'_fitting_active',False) and (watched is page or watched is self.pages or (page is not None and page.isAncestorOf(watched) and watched.isVisible())):
+                    self._layout_timer.start()
+        except (AttributeError,RuntimeError):pass
+        return super().eventFilter(watched,event)
 
     def closeEvent(self, event):
         # Finaliza com segurança uma gravação em andamento antes de fechar.
+        for editor in self.episode_page.report_editors: editor.stop_voice()
         self.recording_page.shutdown()
+        if self.ai_service is not None:
+            self.ai_service.encerrar()  # descarrega o modelo local (tarefa fica retomável)
         super().closeEvent(event)
 
     def add_page(self, name, icon, page):
         index = self.pages.addWidget(page)
         self.page_indices[name] = index
-        button = QPushButton(f"{icon}   {name}")
+        button = QPushButton(name)
+        button._nav_icon={"Home":"home","Criar Novo Episódio":"plus","Gravação":"mic","Edição Automática":"film","Cortes (Reels/Shorts)":"scissors","Configurações":"gear","Prompts":"file"}.get(name,"more")
+        button.setIcon(ui_icon(button._nav_icon)); button.setToolTip(name)
         button.setObjectName("NavButton")
         button.setMinimumHeight(px(48))
         button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -4648,6 +5416,9 @@ class MainWindow(QMainWindow):
         if name == "Criar Novo Episódio":
             self.new_project()
             return
+        if name=="Home":
+            self.show_home(); return
+        if self.pages.currentWidget() is self.episode_page: self.episode_page.persist_on_leave()
         self.pages.setCurrentIndex(self.page_indices[name])
         self.update_nav(name)
         if name == "Home":
@@ -4662,11 +5433,14 @@ class MainWindow(QMainWindow):
             button.style().polish(button)
 
     def show_home(self):
+        if self.pages.currentWidget() is self.episode_page: self.episode_page.persist_on_leave()
         self.pages.setCurrentIndex(self.page_indices["Home"])
         self.update_nav("Home")
+        self.home_page.category_filter.setCurrentText("Todos")
         self.home_page.refresh()
 
     def new_project(self):
+        if self.pages.currentWidget() is self.episode_page: self.episode_page.persist_on_leave()
         self.episode_page.show_setup()
         self.pages.setCurrentIndex(self.page_indices["Criar Novo Episódio"])
         self.update_nav("Criar Novo Episódio")
@@ -4678,6 +5452,25 @@ class MainWindow(QMainWindow):
             self.pages.setCurrentIndex(self.page_indices["Criar Novo Episódio"])
             self.update_nav("Criar Novo Episódio")
 
+    def delete_project_confirmed(self,pid):
+        p=self.store.get(pid)
+        if not p: return
+        rec=self.recording_page
+        if (self.ai_service and self.ai_service.ocupado) or getattr(rec,'session',None) or getattr(rec,'_v2_jobs',{}) or getattr(rec,'_v3_jobs',{}) or any(e.voice_active() for e in getattr(self.episode_page,'report_editors',[]) if hasattr(e,'voice_active')):
+            QMessageBox.warning(self,'Excluir Projeto','Encerre a gravação, montagem ou tarefa de IA antes de excluir.'); return
+        answer=QMessageBox.question(self,'Excluir Projeto',f"Você deseja realmente deletar este projeto?\n\n{p.get('title','')}\n\nOs relatos, áudios, vídeos, imagens e arquivos exclusivos serão excluídos definitivamente. Arquivos primários e mídias externas compartilhadas serão preservados. Não poderá desfazer.",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)
+        if answer!=QMessageBox.StandardButton.Yes: return
+        if getattr(rec,'current_project',None) and rec.current_project.get('id')==pid:
+            if getattr(rec,'player',None):
+                rec.player.stop(); rec.player.setSource(QUrl())
+            rec.set_project(None)
+        try: pending=pr2.delete_owned_project(self.store.file_path,Path(__file__).resolve().parents[1]/'04_PROJETOS',pid)
+        except Exception as e:
+            QMessageBox.warning(self,'Exclusão Interrompida',str(e)); self.home_page.refresh(); return
+        if self.episode_page.project and self.episode_page.project.get('id')==pid:
+            self.episode_page.show_setup(); self.episode_page.report_editors=[]
+        self.show_home()
+        if pending: QMessageBox.warning(self,'Exclusão Incompleta','Projeto removido. Alguns arquivos estavam bloqueados e não foram apagados:\n'+'\n'.join(pending))
     def editor_saved(self, project):
         self.home_page.refresh()
         if project and self.recording_page.current_project:
@@ -4802,6 +5595,7 @@ QLabel { background-color: transparent; color: #E8E9EC; }
 #CreateEpisodeButton { background-color: #008B36; color: white; border: 1px solid #1AC05B; border-radius: 12px; padding: 12px 18px; font-size: 17px; font-weight: bold; }
 #CreateEpisodeButton:hover { background-color: #0AA64A; }
 #ReportCard { background-color: #132A39; border: 1px solid #344B5B; border-radius: 12px; }
+#IAPanel { background-color: #101F2C; border: 1px solid #7A2A31; border-radius: 12px; }
 #ReportNumber { color: #E7B17A; font-size: 14px; font-weight: 900; letter-spacing: 1px; }
 #ReportTitleInput { background-color: #142A39; color: #F1F4F6; border: 1px solid #486071; border-radius: 8px; padding: 8px 10px; font-size: 14px; font-weight: bold; }
 #FieldLabel { color: #E8EDF2; font-size: 12px; font-weight: bold; }
@@ -4840,7 +5634,7 @@ if __name__ == "__main__":
     app.setOrganizationName("ArquivoRestrito")
     app.setApplicationName(APP_NAME)
     configure_ui_scale()
-    app.setStyleSheet(scaled_stylesheet(STYLESHEET))
+    app.setStyleSheet(scaled_stylesheet(STYLESHEET + refinement_styles()))
 
     store = ProjectStore()
     window = MainWindow(store)
