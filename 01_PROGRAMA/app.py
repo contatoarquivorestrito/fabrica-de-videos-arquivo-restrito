@@ -59,8 +59,11 @@ import time
 import servicos_voz
 import alinhamento_leitura
 import continuidade
+import montagem_v2
+import montagem_v3
+import tempfile
 from PySide6.QtCore import QTimer, QEvent, QPropertyAnimation, QEasingCurve, QAbstractAnimation, QPoint
-from PySide6.QtGui import QColor, QFont, QTextCursor, QTextCharFormat, QTextBlockFormat
+from PySide6.QtGui import QColor, QFont, QTextCursor, QTextCharFormat, QTextBlockFormat, QPainter, QPen
 
 TP_COLORS = {
     "nao_lida": "#D6DEE6",    # ainda não lida
@@ -73,7 +76,15 @@ MANUAL_SCROLL_HOLD = 6.0  # segundos em que a posição manual é respeitada
 LATENCIA_BUFFER_ESTIMADA = 0.25
 FAST_MAX_AHEAD = 12        # máximo de palavras destacadas à frente da posição confirmada
 VOICE_TOLERANCE = 0.3      # s de tolerância ao comparar palavras com trechos de voz
-LATENCIA_PALAVRA_COLUNAS = ["hora", "unidade", "palavra", "fonte", "fim_palavra_s",
+TELEPROMPTER_FATOR_ALTURA = 0.83  # altura do painel do teleprompter em relação ao espaço visível (0,92 -> 0,83 em 09/12/2026)
+# Redimensionamento manual (alça no canto inferior direito). Valores padrão =
+# tamanho atual; o tamanho escolhido é salvo em config_audio.json como fração
+# do espaço disponível (vale para qualquer resolução).
+TELEPROMPTER_FRACAO_LARGURA = 1.0
+TELEPROMPTER_ALTURA_MINIMA = 230   # px (antes da escala) do painel inteiro
+TELEPROMPTER_LARGURA_MINIMA = 640  # px (antes da escala)
+QWIDGETSIZE_MAX = 16777215
+LATENCIA_PALAVRA_COLUNAS = ["hora", "tentativa", "unidade", "palavra", "fonte", "fim_palavra_s",
                             "tempo_gravado_s", "atraso_medido_s", "atraso_buffer_estimado_s"]
 LATENCIA_COLUNAS = [
     "hora", "tempo_gravacao_s", "confirmadas", "provisorias", "final", "dispositivo",
@@ -273,6 +284,79 @@ class Panel(QFrame):
             heading = QLabel(title)
             heading.setObjectName("PanelTitle")
             self.panel_layout.addWidget(heading)
+
+
+class ResizeGrip(QWidget):
+    """Alça discreta (três traços diagonais) para redimensionar SOMENTE um
+    painel, como o canto de uma janela do Windows. Não redimensiona a janela:
+    informa o deslocamento do mouse a quem a criou (callbacks)."""
+
+    def __init__(self, on_start, on_drag, on_end, on_reset, parent=None):
+        super().__init__(parent)
+        self._callbacks = (on_start, on_drag, on_end, on_reset)
+        self._origin = None
+        self._hover = False
+        self.setObjectName("TeleprompterResizeGrip")
+        self.setFixedSize(px(14), px(14))
+        self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        self.setToolTip("Arraste para ajustar a altura e a largura do teleprompter.\n"
+                        "Duplo clique: volta ao tamanho padrão.")
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor("#C9D3DC" if (self._hover or self._origin is not None) else "#6F7B87"))
+        pen.setWidthF(max(1.0, px(1.4)))
+        painter.setPen(pen)
+        w, h = self.width(), self.height()
+        m = px(3)
+        for k in (1, 2, 3):
+            d = k * (w - m) / 3.4
+            painter.drawLine(int(w - m - d), h - m, w - m, int(h - m - d))
+        painter.end()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._origin = event.globalPosition().toPoint()
+            self._callbacks[0]()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._origin is not None:
+            delta = event.globalPosition().toPoint() - self._origin
+            self._callbacks[1](delta.x(), delta.y())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._origin is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._origin = None
+            self._callbacks[2]()
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._origin = None
+            self._callbacks[3]()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
 
 def clear_layout(layout):
@@ -1671,6 +1755,10 @@ class RecordingPage(QWidget):
         self.audio_output = None
         # Captura real: um único motor alimenta medidor, gravação e reconhecimento
         self.audio_config = servicos_voz.carregar_config_audio(self.store.directory)
+        self._tp_target_h = None   # espaço vertical disponível (fit_to_viewport)
+        self._tp_drag = None       # estado do arraste da alça
+        self._tp_anchor = None     # posição de leitura a preservar ao redimensionar
+        self.tp_height_frac, self.tp_width_frac = self._tp_saved_fractions()
         self.selected_microphone = self.audio_config.get("microphone", "")
         self.engine = servicos_voz.AudioEngine(self)
         self.engine.levels.connect(self._store_audio_level)
@@ -1699,9 +1787,19 @@ class RecordingPage(QWidget):
         self.recognizer.words_received.connect(self._words_received)
         self.recognizer.stream_closed.connect(self._stream_closed)
         self.recognizer.file_result.connect(self._file_result)
+        # montagem V2 em segundo plano (segunda passagem + refino das emendas)
+        self._v2_jobs = {}
+        self.recognizer.file_result.connect(self._v2_file_result)
+        self.recognizer.windows_result.connect(self._v2_windows_result)
         self.recognizer.error_occurred.connect(self._recognizer_error)
-        # Acompanhamento rápido (somente visual; Whisper base na GPU)
-        self.fast_tracker = servicos_voz.FastTrackerClient(self)
+        # Motor C: análise definitiva depois de "Encerrar Sessão" (montagem V3)
+        self._v3_jobs = {}
+        # Motor A (somente visual): Vosk restrito ao roteiro, CPU, blocos de 100 ms.
+        # Reserva automática: Whisper base na GPU (acompanhador anterior).
+        if self.audio_config.get("motor_visual", "vosk") == "vosk" and servicos_voz.motor_vosk_disponivel():
+            self.fast_tracker = servicos_voz.VoskTrackerClient(self)
+        else:
+            self.fast_tracker = servicos_voz.FastTrackerClient(self)
         self.fast_tracker.fast_words.connect(self._fast_words_received)
         self.fast_tracker.error_occurred.connect(self._fast_tracker_error)
         self.fast_tracking_enabled = bool(self.audio_config.get("acompanhamento_rapido", True))
@@ -1718,7 +1816,11 @@ class RecordingPage(QWidget):
         self.tp_fast_unit = None       # posição do acompanhamento rápido (só visual)
         self._unit_times = {}          # unidade -> fim da palavra no áudio (medição)
         self._visual_last = 0          # última posição visual medida
+        self._tentativa = 1            # tentativa de leitura (medição por tentativa)
+        self.tp_visual_retake = None   # retomada vista pelo acompanhamento rápido (só visual)
+        self._tentativa_inicio = 0.0
         self._voice_spans = []         # [início, fim] com voz detectada (tempo da gravação)
+        self._fast_frases = {}         # frase do Motor A -> posição visual no início dela
         # Continuidade persistente (04_PROJETOS/<projeto>/continuidade.json)
         self.continuity = None
         self.continuity_file = None
@@ -1938,7 +2040,7 @@ class RecordingPage(QWidget):
 
         # ACOMPANHAMENTO DO TEXTO (horizontal, acima) + TELEPROMPTER (largura total)
         reading = Panel()
-        reading.setMinimumHeight(px(380))  # altura ajustada à janela em fit_to_viewport
+        reading.setMinimumHeight(px(TELEPROMPTER_ALTURA_MINIMA))  # altura: fit_to_viewport / alça manual
         reading_header = QHBoxLayout()
         reading_title = QLabel("▤  Teleprompter — aguardando projeto")
         reading_title.setObjectName("PanelTitle")
@@ -1948,8 +2050,9 @@ class RecordingPage(QWidget):
         reading_header.addWidget(reading_title, 1)
         self.fast_tracking_check = QCheckBox("Acompanhamento rápido")
         self.fast_tracking_check.setToolTip(
-            "Destaque mais rápido com um segundo reconhecedor leve na GPU (somente visual; "
-            "a montagem continua usando o reconhecimento principal).")
+            "Destaque palavra por palavra com um reconhecedor leve restrito ao texto do roteiro "
+            "(processador, sem placa de vídeo). Somente visual: a montagem final é feita "
+            "depois, pela análise definitiva da gravação completa.")
         self.fast_tracking_check.setChecked(self.fast_tracking_enabled)
         self.fast_tracking_check.toggled.connect(self.toggle_fast_tracking)
         reading_header.addWidget(self.fast_tracking_check)
@@ -1960,7 +2063,7 @@ class RecordingPage(QWidget):
         self.teleprompter = QTextBrowser()
         self.teleprompter.setObjectName("Teleprompter")
         self.teleprompter.setOpenExternalLinks(False)
-        self.teleprompter.setMinimumHeight(px(260))
+        self.teleprompter.setMinimumHeight(px(110))  # permite reduzir pela alça (painel mínimo limita)
         self.teleprompter.setHtml(
             "<div style='color:#AAB5C0;text-align:center;padding:35px;'>"
             "Carregue um projeto para visualizar os relatos aqui."
@@ -1999,7 +2102,16 @@ class RecordingPage(QWidget):
         )
         self.voice_scroll_label.setObjectName("Muted")
         self.voice_scroll_label.setWordWrap(True)
-        reading.panel_layout.addWidget(self.voice_scroll_label)
+        # Linha inferior: aviso de rolagem + alça de redimensionamento (canto
+        # inferior direito). A alça muda só as dimensões do painel.
+        bottom_row = QHBoxLayout()
+        bottom_row.setContentsMargins(0, 0, 0, 0)
+        bottom_row.setSpacing(px(6))
+        bottom_row.addWidget(self.voice_scroll_label, 1)
+        self.tp_resize_grip = ResizeGrip(self._tp_resize_start, self._tp_resize_drag,
+                                         self._tp_resize_end, self._tp_resize_reset, reading)
+        bottom_row.addWidget(self.tp_resize_grip, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
+        reading.panel_layout.addLayout(bottom_row)
         self.reading_panel = reading
 
         # Os mesmos widgets do painel vertical aprovado, em três blocos lado a
@@ -2075,6 +2187,7 @@ class RecordingPage(QWidget):
 
         narration.panel_layout.addLayout(blocks, 1)
         self.narration_panel = narration
+        narration.installEventFilter(self)  # largura disponível p/ o teleprompter
         content_layout.addWidget(narration)
         content_layout.addWidget(reading)
 
@@ -2252,6 +2365,7 @@ class RecordingPage(QWidget):
             self._log_event(f"Relato alterado para “{sections[index].get('title', 'Relato')}”", "#AAB5C0")
             self.recognizer.command("config", hotwords=self._hotwords())
             self._reset_visual_tracking()
+            self._fast_tracker_script()
         self.refresh_teleprompter()
         self.refresh_stages()
         if self.session is None:
@@ -2403,6 +2517,361 @@ class RecordingPage(QWidget):
                                 "segmentos": segments}
         self._log_event(f"Montagem consolidada de {len(parts)} sessões: {output.name}", "#21D45A")
 
+    # ------------------------------------------------------------------
+    # Montagem V2 (segundo plano; não altera a V1 nem os originais)
+    # ------------------------------------------------------------------
+    V2_TIPOS = {"emenda_sem_pausa": "emenda sem pausa", "possivel_omissao": "possível omissão",
+                "troca": "palavra trocada", "fala_fora_do_roteiro": "fala fora do roteiro",
+                "tentativa_duvidosa": "tentativa duvidosa", "trecho_nao_lido": "trecho não lido",
+                "corte_duvidoso": "corte duvidoso"}
+
+    def _v2_start(self, session, sections_data):
+        project = self.current_project
+        if not sections_data or not project or session["project_id"] != project.get("id"):
+            return
+        sections = project.get("sections", [])
+        relatos = [{"indice": d["indice"], "alinhamento": d["alinhamento"],
+                    "paragrafos": split_paragraphs(section_text(sections[d["indice"]]))}
+                   for d in sections_data if d["indice"] < len(sections)]
+        if not relatos:
+            return
+        job = {"id": "v2:" + session["id"], "sessao_id": session["id"], "wav": session["path"],
+               "relatos": relatos, "projeto_id": session["project_id"],
+               "gravacao_id": session.get("recording_id"), "segunda": None, "lotes": None}
+        self._v2_jobs[job["id"]] = job
+        if self.recognizer.running:
+            self._log_event("Montagem V2: segunda análise da gravação completa…", "#8FB3D9")
+            self.recognizer.command("arquivo", id=job["id"], caminho=job["wav"])
+            QTimer.singleShot(180000, lambda: self._v2_timeout(job["id"]))
+        else:
+            self._v2_finish(job, None, "reconhecedor indisponível: sem segunda passagem nem refino")
+
+    def _v2_timeout(self, job_id):
+        job = self._v2_jobs.get(job_id)
+        if job is not None:
+            self._v2_finish(job, None, "tempo esgotado na segunda análise")
+
+    def _v2_file_result(self, message):
+        job = self._v2_jobs.get(str(message.get("id")))
+        if job is None:
+            return
+        if message.get("erro"):
+            self._v2_finish(job, None, f"segunda passagem falhou: {message['erro']}")
+            return
+        job["segunda"] = message.get("palavras") or []
+        # janelas das emendas: planejamento a seco (sem refino), mesmo algoritmo
+        lotes = []
+
+        def coletar(janelas):
+            lotes.append([list(j) for j in janelas])
+            return [[] for _ in janelas]
+        try:
+            montagem_v2.montar_sessao(job["wav"], job["relatos"], job["segunda"], gravar=False, refinador=coletar)
+        except Exception:
+            servicos_voz.LOG.exception("Montagem V2 (planejamento) %s", job["id"])
+        job["lotes"] = lotes
+        janelas = [j for lote in lotes for j in lote]
+        if janelas and self.recognizer.running:
+            self.recognizer.command("trechos", id=job["id"], caminho=job["wav"], janelas=janelas)
+        else:
+            self._v2_finish(job, None)
+
+    def _v2_windows_result(self, message):
+        job = self._v2_jobs.get(str(message.get("id")))
+        if job is None:
+            return
+        if message.get("erro"):
+            self._v2_finish(job, None, f"refino indisponível: {message['erro']}")
+            return
+        respostas, partes, k = message.get("janelas") or [], [], 0
+        for lote in job["lotes"] or []:
+            partes.append(respostas[k:k + len(lote)])
+            k += len(lote)
+        job["respostas"] = partes
+        self._v2_finish(job, partes)
+
+    @staticmethod
+    def _v2_refinador_cache(janelas_salvas, respostas_salvas):
+        """Refino a partir das respostas já guardadas (janelas iguais)."""
+        mapa = {tuple(round(x, 3) for x in j): r for j, r in zip(janelas_salvas, respostas_salvas)}
+        return lambda janelas: [mapa.get(tuple(round(x, 3) for x in j), []) for j in janelas]
+
+    def _v2_finish(self, job, partes, nota=""):
+        if self._v2_jobs.pop(job["id"], None) is None:
+            return
+        refinador = None
+        if partes is not None:
+            fila = iter(partes)
+            refinador = lambda janelas: next(fila, [[] for _ in janelas])  # noqa: E731
+        try:
+            result = montagem_v2.montar_sessao(job["wav"], job["relatos"], job["segunda"], gravar=True,
+                                               refinador=refinador)
+            result.pop("_env", None)
+            _w, _j, extra = montagem_v2.caminhos_sessao(job["wav"])
+            janelas = [j for lote in job.get("lotes") or [] for j in lote]
+            respostas = [r for parte in partes or [] for r in parte]
+            servicos_voz.gravar_json(montagem_v2.caminho_livre(extra), {
+                "arquivo": job["wav"], "gerado_em": datetime.now().isoformat(timespec="seconds"),
+                "palavras": job["segunda"], "janelas": janelas, "respostas": respostas, "observacao": nota})
+        except Exception:
+            servicos_voz.LOG.exception("Montagem V2 %s", job["id"])
+            self._log_event("Montagem V2 não gerada (ver log); a montagem anterior está preservada", "#F0A12B")
+            return
+        if not result.get("montagem"):
+            self._log_event("Montagem V2: nenhum trecho do roteiro reconhecido", "#F0A12B")
+            return
+        revisar = [r for r in result["revisao"] if r.get("gravidade") != "info"]
+        if job["gravacao_id"]:
+            self._update_recording_entry(job["projeto_id"], job["gravacao_id"], montage_v2_path=result["montagem"],
+                                         montage_v2_review=len(revisar))
+        self._log_event(f"Montagem V2 pronta: {Path(result['montagem']).name}"
+                        + (f" — {nota}" if nota else ""), "#21D45A")
+        servicos_voz.LOG.info("Montagem V2 %s: %s (%s itens para revisar) %s", job["sessao_id"],
+                              result["montagem"], len(revisar), nota)
+        if revisar:
+            listed = "; ".join(f"{self.V2_TIPOS.get(r['tipo'], r['tipo'])} em “{r.get('palavra', '')}” "
+                               f"({servicos_voz.formatar_tempo(r.get('inicio') or 0)})" for r in revisar[:4])
+            self.review_label.setText(f"⚠  Montagem V2 — revisar ({len(revisar)}): {listed}")
+        else:
+            self.review_label.setText("✓  Montagem V2 sem pendências de revisão.")
+        for relato in job["relatos"]:
+            try:
+                self._v2_consolidate(relato["indice"], job)
+            except Exception:
+                servicos_voz.LOG.exception("Consolidado V2 do relato %s", relato["indice"])
+
+    def _v2_consolidate(self, index, job):
+        if self.continuity is None or not self.current_project or self.current_project.get("id") != job["projeto_id"]:
+            return
+        entry = self._continuity_entry(index)
+        valid = continuidade.sessoes_validas(entry) if entry else []
+        if len(valid) < 2:
+            return
+        paragrafos = next(r["paragrafos"] for r in job["relatos"] if r["indice"] == index)
+        sessoes, refinadores = [], {}
+        for item in valid:
+            try:
+                data = json.loads(Path(item["sessao_json"]).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            relato = next((r for r in data.get("relatos", []) if r.get("indice") == index), None)
+            if not relato:
+                continue
+            extra = montagem_v2.caminhos_sessao(item["wav"])[2]
+            cache = {}
+            if extra.is_file():
+                try:
+                    cache = json.loads(extra.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    cache = {}
+            sessoes.append({"wav": item["wav"], "alinhamento": relato["alinhamento"],
+                            "paragrafos": paragrafos, "segunda": cache.get("palavras")})
+            refinadores[str(item["wav"])] = self._v2_refinador_cache(cache.get("janelas") or [],
+                                                                     cache.get("respostas") or [])
+        if len(sessoes) < 2:
+            return
+        folder = Path(job["wav"]).parent
+        output = folder / f"relato_{index + 1}_consolidado_v2_{datetime.now():%Y%m%d_%H%M%S}.wav"
+        result = montagem_v2.consolidar(sessoes, index, output, refinadores)
+        entry["consolidado_v2"] = {"arquivo": result["arquivo"], "gerado_em": continuidade.agora(),
+                                   "sessoes": [i["id"] for i in valid], "duracao_s": result["duracao_s"],
+                                   "segmentos": result["segmentos"],
+                                   "revisao": [r for r in result["revisao"] if r.get("gravidade") != "info"]}
+        self._continuity_save()
+        self._log_event(f"Consolidado V2 de {len(sessoes)} sessões: {Path(result['arquivo']).name}", "#21D45A")
+
+    # ------------------------------------------------------------------
+    # Motor C — análise definitiva e montagem V3 (seleção positiva)
+    # ------------------------------------------------------------------
+    V3_TIPOS = dict(V2_TIPOS, som_sem_palavra="som sem palavra reconhecida", corte_com_som="corte com som",
+                    palavra_duplicada="palavra duplicada")
+
+    @staticmethod
+    def _v3_definitive_file(wav):
+        """Alinhamento definitivo mais recente de uma gravação (ou None)."""
+        base = montagem_v3.caminhos_sessao(wav)[2]
+        achados = sorted(base.parent.glob(base.stem + "*.json"), key=lambda p: p.stat().st_mtime)
+        return achados[-1] if achados else None
+
+    def _v3_start(self, session, sections_data):
+        project = self.current_project
+        if not sections_data or not project or session["project_id"] != project.get("id"):
+            return
+        sections = project.get("sections", [])
+        wav = str(session["path"])
+        duration = float(session.get("duration") or 0.0) or 1e9
+        retomadas = [p["fim"] for p in session["pausas"] if p.get("fim") is not None]
+        relatos, pedidos = [], []
+        for data in sections_data:
+            index = data["indice"]
+            if index >= len(sections):
+                continue
+            paragrafos = split_paragraphs(section_text(sections[index]))
+            relatos.append({"indice": index, "paragrafos": paragrafos, "alinhamento_vivo": data["alinhamento"],
+                            "palavras_vivas": session["palavras"], "retomadas": retomadas})
+            pedidos.append({"indice": index, "palavras": montagem_v3.preparar(paragrafos)[4],
+                            "trechos": montagem_v3.trechos_do_relato(session["sections"], index, duration)})
+        if not relatos:
+            return
+        itens = [{"wav": wav, "saida": str(montagem_v3.caminhos_sessao(wav)[2]), "relatos": pedidos}]
+        itens += self._v3_previous_items(relatos, wav)
+        job = {"id": "v3:" + session["id"], "sessao_id": session["id"], "wav": wav, "relatos": relatos,
+               "projeto_id": session["project_id"], "gravacao_id": session.get("recording_id"),
+               "destaques": list(session.get("_destaques") or []),
+               "marca": session["started_at"].strftime("%Y%m%d_%H%M%S"),
+               "session": session, "sections_data": sections_data}
+        runner = servicos_voz.DefinitiveAlignJob({"itens": itens}, Path(tempfile.gettempdir()) / "FabricaVideos_motor_c",
+                                                 self)
+        runner.finished_ok.connect(lambda msg, j=job: self._v3_finished(j, msg))
+        runner.failed.connect(lambda text, j=job: self._v3_failed(j, text))
+        job["runner"] = runner
+        self._v3_jobs[job["id"]] = job
+        self._log_event("Análise definitiva: alinhando a gravação completa ao roteiro…", "#8FB3D9")
+        runner.start()
+
+    def _v3_previous_items(self, relatos, wav_atual):
+        """Sessões anteriores do mesmo relato ainda sem alinhamento definitivo
+        (necessário para a montagem consolidada V3)."""
+        itens = []
+        for relato in relatos:
+            entry = self._continuity_entry(relato["indice"])
+            for item in (continuidade.sessoes_validas(entry) if entry else []):
+                if str(item["wav"]) == wav_atual or self._v3_definitive_file(item["wav"]) is not None:
+                    continue
+                try:
+                    data = json.loads(Path(item["sessao_json"]).read_text(encoding="utf-8"))
+                except (OSError, ValueError, TypeError):
+                    continue
+                itens.append({"wav": str(item["wav"]), "saida": str(montagem_v3.caminhos_sessao(item["wav"])[2]),
+                              "relatos": [{"indice": relato["indice"],
+                                           "palavras": montagem_v3.preparar(relato["paragrafos"])[4],
+                                           "trechos": montagem_v3.trechos_do_relato(
+                                               data.get("relatos_lidos"), relato["indice"],
+                                               float(data.get("duracao_s") or 0.0) or 1e9)}]})
+        return itens
+
+    def _v3_failed(self, job, text):
+        if self._v3_jobs.pop(job["id"], None) is None:
+            return
+        servicos_voz.LOG.warning("Motor C indisponível (%s): %s — usando a montagem V2", job["sessao_id"], text)
+        self._log_event("Análise definitiva indisponível — gerando a montagem V2 (reserva)", "#F0A12B")
+        try:
+            self._v2_start(job["session"], job["sections_data"])
+        except Exception:
+            servicos_voz.LOG.exception("Montagem V2 (reserva) %s", job["sessao_id"])
+
+    def _v3_finished(self, job, message):
+        if self._v3_jobs.pop(job["id"], None) is None:
+            return
+        try:
+            definitivo = json.loads(Path(message["saidas"][0]).read_text(encoding="utf-8"))
+            result = montagem_v3.montar_sessao(job["wav"], job["relatos"], definitivo, gravar=True)
+            result.pop("_env", None)
+        except Exception:
+            servicos_voz.LOG.exception("Montagem V3 %s", job["id"])
+            self._log_event("Montagem final (V3) não gerada (ver log); as montagens anteriores estão preservadas",
+                            "#F0A12B")
+            return
+        if not result.get("montagem"):
+            self._log_event("Montagem final (V3): nenhum trecho do roteiro reconhecido", "#F0A12B")
+            return
+        revisar = [r for r in result["revisao"] if r.get("gravidade") != "info"]
+        if job["gravacao_id"]:
+            self._update_recording_entry(job["projeto_id"], job["gravacao_id"], montage_v3_path=result["montagem"],
+                                         montage_v3_review=len(revisar))
+        removidos = len(result.get("removidos") or [])
+        self._log_event(f"Montagem final (V3) pronta: {Path(result['montagem']).name}"
+                        + (f" — {removidos} som(ns) fora do roteiro retirado(s)" if removidos else ""), "#21D45A")
+        servicos_voz.LOG.info("Montagem V3 %s: %s (%s itens para revisar, %s sons removidos; Motor C %.1f s)",
+                              job["sessao_id"], result["montagem"], len(revisar), removidos,
+                              float(message.get("tempo_s") or 0.0))
+        if revisar:
+            listed = "; ".join(f"{self.V3_TIPOS.get(r['tipo'], r['tipo'])} em “{r.get('palavra', '')}” "
+                               f"({servicos_voz.formatar_tempo(r.get('inicio') or 0)})" for r in revisar[:4])
+            self.review_label.setText(f"⚠  Montagem final — revisar ({len(revisar)}): {listed}")
+        else:
+            self.review_label.setText("✓  Montagem final sem pendências de revisão.")
+        try:
+            self._v3_latency(job, result)
+        except Exception:
+            servicos_voz.LOG.exception("Latência definitiva %s", job["sessao_id"])
+        for relato in job["relatos"]:
+            try:
+                self._v3_consolidate(relato["indice"], job)
+            except Exception:
+                servicos_voz.LOG.exception("Consolidado V3 do relato %s", relato["indice"])
+
+    def _v3_latency(self, job, result):
+        """Latência REAL do destaque: instante do destaque (tempo gravado) − fim
+        preciso da palavra (alinhamento definitivo), na tentativa em curso."""
+        alinhamentos = result.get("alinhamento_definitivo") or {}
+        linhas, atrasos = [], []
+        for indice, unidade, momento, tentativa, inicio_tentativa in job["destaques"]:
+            alinh = alinhamentos.get(str(indice))
+            if not alinh or unidade >= len(alinh.get("lidas") or []):
+                continue
+            fins = [float(x[2]) for x in alinh["lidas"][unidade]
+                    if inicio_tentativa - 0.5 <= float(x[2]) <= momento + 0.3]
+            if not fins:
+                continue
+            atraso = round(momento - max(fins), 3)
+            atrasos.append(atraso)
+            linhas.append({"relato": indice, "tentativa": tentativa, "unidade": unidade,
+                           "fim_palavra_definitivo_s": round(max(fins), 3), "destaque_tempo_gravado_s": momento,
+                           "atraso_real_s": atraso})
+        if not atrasos:
+            return
+        servicos_voz.PASTA_LOGS.mkdir(parents=True, exist_ok=True)
+        caminho = servicos_voz.PASTA_LOGS / f"latencia_definitiva_{job['marca']}.csv"
+        with open(caminho, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(linhas[0]), delimiter=";")
+            writer.writeheader()
+            writer.writerows(linhas)
+        ordem = sorted(atrasos)
+
+        def q(p):
+            return ordem[min(len(ordem) - 1, int(round(p * (len(ordem) - 1))))]
+        texto = (f"Latência real do destaque ({len(ordem)} palavras, contra o alinhamento definitivo): "
+                 f"média {sum(ordem) / len(ordem):.2f} s · mediana {q(0.5):.2f} s · p90 {q(0.9):.2f} s · "
+                 f"p95 {q(0.95):.2f} s · máx. {ordem[-1]:.2f} s (+ ~{LATENCIA_BUFFER_ESTIMADA:.2f} s estimados do buffer)")
+        servicos_voz.LOG.info(texto)
+        self._log_event(texto, "#D4DCE4")
+
+    def _v3_consolidate(self, index, job):
+        if self.continuity is None or not self.current_project or self.current_project.get("id") != job["projeto_id"]:
+            return
+        entry = self._continuity_entry(index)
+        valid = continuidade.sessoes_validas(entry) if entry else []
+        if len(valid) < 2:
+            return
+        paragrafos = next(r["paragrafos"] for r in job["relatos"] if r["indice"] == index)
+        sessoes = []
+        for item in valid:
+            arquivo = self._v3_definitive_file(item["wav"])
+            try:
+                data = json.loads(Path(item["sessao_json"]).read_text(encoding="utf-8"))
+                definitivo = json.loads(arquivo.read_text(encoding="utf-8")) if arquivo else None
+            except (OSError, ValueError, TypeError):
+                continue
+            relato = next((r for r in data.get("relatos", []) if r.get("indice") == index), None)
+            if not relato or not definitivo:
+                continue
+            sessoes.append({"wav": item["wav"], "paragrafos": paragrafos, "definitivo": definitivo,
+                            "alinhamento_vivo": relato["alinhamento"],
+                            "palavras_vivas": data.get("palavras_tempo_real"),
+                            "retomadas": [p["fim"] for p in data.get("pausas") or [] if p.get("fim") is not None]})
+        if len(sessoes) < 2:
+            return
+        output = Path(job["wav"]).parent / f"relato_{index + 1}_consolidado_v3_{datetime.now():%Y%m%d_%H%M%S}.wav"
+        result = montagem_v3.consolidar(sessoes, index, output)
+        entry["consolidado_v3"] = {"arquivo": result["arquivo"], "gerado_em": continuidade.agora(),
+                                   "sessoes": [i["id"] for i in valid], "duracao_s": result["duracao_s"],
+                                   "segmentos": result["segmentos"],
+                                   "revisao": [r for r in result["revisao"] if r.get("gravidade") != "info"]}
+        self._continuity_save()
+        self._log_event(f"Montagem consolidada final (V3) de {len(sessoes)} sessões: {Path(result['arquivo']).name}",
+                        "#21D45A")
+
     def reset_story_progress(self):
         """Reiniciar do zero: as sessões anteriores ficam marcadas como
         descartadas. Nenhum arquivo é apagado."""
@@ -2511,10 +2980,24 @@ class RecordingPage(QWidget):
         # posição visual antecipada (somente exibição; não altera o alinhador):
         # a maior entre a prévia do reconhecedor e o acompanhamento rápido
         base = self._confirmed_base(aligner)
+        retake = self.tp_visual_retake
+        if retake is not None and (aligner is None or self.session is None or aligner.cursor <= retake["fim"]
+                                   or self.engine.seconds - retake["t"] > 5.0):
+            self.tp_visual_retake = retake = None  # confirmada pelo principal, ou alarme falso (5 s)
+        if retake is not None:
+            # até o reconhecedor principal confirmar: o trecho depois da retomada
+            # aparece como "sendo regravado" e o destaque segue a nova leitura
+            base = retake["fim"]
+            for unit in range(retake["fim"], min(aligner.max_cursor, aligner.n)):
+                token = aligner.token_de[unit]
+                if states.get(token) == "lida":
+                    states[token] = "regravando"
+            current = aligner.token_de[min(base, aligner.n - 1)]
         preview = None
         if self.session is not None and aligner is not None:
-            candidates = [u for u in (self.tp_preview_unit, self.tp_fast_unit) if u is not None]
-            preview = min(max(candidates), base + FAST_MAX_AHEAD) if candidates else None
+            candidates = [u for u in ((self.tp_fast_unit,) if retake is not None
+                                      else (self.tp_preview_unit, self.tp_fast_unit)) if u is not None]
+            preview = max(candidates) if candidates else None
         if aligner and preview is not None and preview > base:
             for unit in range(base, min(preview, aligner.n)):
                 token = aligner.token_de[unit]
@@ -2628,6 +3111,12 @@ class RecordingPage(QWidget):
         try:
             teleprompter = getattr(self, "teleprompter", None)
             events_list = getattr(self, "events_list", None)
+            if event.type() == QEvent.Type.Resize:
+                if watched is getattr(self, "narration_panel", None):
+                    self._tp_apply_width()  # janela mudou: largura escolhida acompanha
+                elif teleprompter is not None and watched is teleprompter.viewport() \
+                        and self._tp_anchor is not None:
+                    QTimer.singleShot(0, self._tp_restore_anchor)  # mantém a palavra no lugar
             if event.type() == QEvent.Type.Wheel:
                 target = None
                 if teleprompter is not None and watched is teleprompter.viewport():
@@ -3055,6 +3544,7 @@ class RecordingPage(QWidget):
         self._reset_visual_tracking()
         self._voice_spans = [[0.0, None]] if self.engine.voice else []
         if self.fast_tracking_enabled and self.fast_tracker.running:
+            self._fast_tracker_script()
             self.fast_tracker.command("iniciar")
         self._visual_last = self._confirmed_base(self.aligners.get(self.selected_section_index))
         self.manual_scroll_until = 0.0
@@ -3172,6 +3662,7 @@ class RecordingPage(QWidget):
                     if event["tipo"] in ("regravacao", "salto", "inicio_leitura"):
                         # a leitura mudou de ponto: a posição visual volta à confirmada
                         self.tp_fast_unit = None
+                        self.tp_visual_retake = None
         recent = " ".join(w.get("w", "") for w in self.session["palavras"][-12:])
         heard = html.escape(recent)
         if provisional:
@@ -3202,10 +3693,14 @@ class RecordingPage(QWidget):
 
     # -- acompanhamento rápido (somente visual) -------------------------------
     def _reset_visual_tracking(self):
+        self._fast_frases = {}         # frase do Motor A -> posição visual no início dela
         self.tp_fast_unit = None
         self.tp_preview_unit = None
         self._unit_times = {}
         self._visual_last = 0
+        self._tentativa = 1
+        self._tentativa_inicio = 0.0
+        self.tp_visual_retake = None
 
     def _in_voice(self, start, end):
         """A palavra [start, end] cai em trecho com voz detectada?"""
@@ -3226,20 +3721,85 @@ class RecordingPage(QWidget):
             return
         # só palavras pronunciadas em trechos com voz detectada (nunca no silêncio)
         words = [w for w in msg.get("palavras") or [] if self._in_voice(w["s"], w["e"])]
+        if self.tp_visual_retake is not None and self.tp_visual_retake.get("e_min") is not None                 and msg.get("motor") == "vosk":
+            # depois de uma retomada, palavras da tentativa ANTERIOR (ainda na janela) não avançam
+            words = [w for w in words if float(w["e"]) >= self.tp_visual_retake["e_min"] - 0.05]
         if not words:
             return
-        start = max(u for u in (self._confirmed_base(aligner), self.tp_preview_unit, self.tp_fast_unit)
-                    if u is not None)
+        if self.tp_visual_retake is not None:
+            start = max(self.tp_visual_retake["fim"], self.tp_fast_unit or 0)
+        else:
+            start = max(u for u in (self._confirmed_base(aligner), self.tp_preview_unit, self.tp_fast_unit)
+                        if u is not None)
+        motor = msg.get("motor") or getattr(self.fast_tracker, "motor", "whisper")
+        estimados = {round(float(w["e"]), 3) for w in words if w.get("est")}
+
+        def fonte(end):
+            if round(float(end), 3) in estimados:
+                return "vosk_estimado"  # fim estimado: fora da estatística medida
+            return "vosk" if motor == "vosk" else "rapido"
+        # Motor A: posição visual quando a frase em curso começou (as palavras
+        # parciais nunca se repetem entre frases, ao contrário das janelas do Whisper)
+        base_frase = None
+        if motor == "vosk" and msg.get("frase") is not None:
+            base_frase = self._fast_frases.setdefault(msg["frase"], start)
         position, times = alinhamento_leitura.acompanhar_continuidade(aligner.ref, start, words)
-        position = min(position, self._confirmed_base(aligner) + FAST_MAX_AHEAD)
+        if position <= start:
+            # retomada (o narrador voltou ao início da frase): o destaque volta
+            # sem esperar a confirmação do reconhecedor principal
+            # Motor A entrega só palavras inteiras: a retomada termina na palavra mais recente
+            inteiras = motor == "vosk"
+            back = alinhamento_leitura.detectar_retomada(aligner.ref, start, words, tolerar_final=not inteiras)
+            novas = [w for w in words if w.get("est")]
+            if back is None and base_frase is not None and len(novas) >= 3:
+                # a frase em curso relê um trecho destacado ANTES dela: retomada,
+                # mesmo que logo atrás da posição atual ("o imóvel era antigo")
+                back = alinhamento_leitura.detectar_retomada(aligner.ref, base_frase + 2, novas, tolerar_final=False)
+            if back is not None and base_frase is not None:
+                # o resto desta frase segue pela continuidade a partir da retomada
+                self._fast_frases[msg["frase"]] = back[0]
+            if back is not None:
+                inicio, fim, times = back
+                self.tp_visual_retake = {"inicio": inicio, "fim": fim, "t": self.engine.seconds,
+                                         "t0": min(times.values()) - 1.0, "e_min": min(times.values())}
+                self.tp_fast_unit = fim
+                for unit, end in times.items():
+                    self._unit_times[unit] = (fonte(end), end)
+                self._refresh_highlight()
+                return
+        # no máximo FAST_MAX_AHEAD palavras por atualização, a partir da posição visual
+        # atual (antes: a partir da confirmada, o que congelava o destaque quando o
+        # reconhecedor principal demorava 4-7 s)
+        position = min(position, start + FAST_MAX_AHEAD)
         if position > start:
             for unit, end in times.items():
-                self._unit_times.setdefault(unit, ("rapido", end))
+                self._unit_times.setdefault(unit, (fonte(end), end))
             self.tp_fast_unit = position
             self._refresh_highlight()
 
+    def _fast_tracker_script(self):
+        """Motor A: envia o roteiro do relato selecionado (gramática restrita)."""
+        if getattr(self.fast_tracker, "motor", "") != "vosk" or not self.fast_tracker.running \
+                or not self.current_project:
+            return
+        _section, _text, tokens, units = self._section_reference(self.selected_section_index)
+        self.fast_tracker.command("roteiro", palavras=alinhamento_leitura.palavras_gramatica(tokens, units))
+
     def _fast_tracker_error(self, text, fatal):
         servicos_voz.LOG.warning("Acompanhamento rápido (%s): %s", "fatal" if fatal else "recuperável", text)
+        if fatal and getattr(self.fast_tracker, "motor", "") == "vosk":
+            # reserva: acompanhador anterior (Whisper base na GPU)
+            antigo = self.fast_tracker
+            self.fast_tracker = servicos_voz.FastTrackerClient(self)
+            self.fast_tracker.fast_words.connect(self._fast_words_received)
+            self.fast_tracker.error_occurred.connect(self._fast_tracker_error)
+            QTimer.singleShot(0, antigo.stop)
+            self._log_event("Acompanhamento rápido: Vosk indisponível — usando o Whisper base", "#F0A12B")
+            if self.fast_tracking_enabled:
+                self.fast_tracker.start()
+                if self.session is not None and not self.session.get("finalizing"):
+                    self.fast_tracker.command("iniciar")
+            return
         if fatal:
             self.tp_fast_unit = None
             if self.session is not None and not self.session.get("_aviso_rapido"):
@@ -3310,20 +3870,46 @@ class RecordingPage(QWidget):
         if session is None or aligner is None:
             return
         if visual < self._visual_last:
-            self._visual_last = visual  # retomada: a medição recomeça deste ponto
+            # retomada: nova tentativa; os tempos das palavras deste ponto em diante
+            # passam a ser os da NOVA leitura (antes eram os da primeira, o que
+            # gerava atrasos falsos de 8-19 s nas releituras)
+            self._visual_last = visual
+            self._unit_times = {u: v for u, v in self._unit_times.items() if u < visual}
+            self._tentativa += 1
+            # início desta tentativa: o momento da retomada (rápido ou principal)
+            inicio = self.engine.seconds - 1.5
+            if self.tp_visual_retake is not None:
+                inicio = self.tp_visual_retake["t0"]
+            else:
+                voltas = [ev for ev in getattr(aligner, "eventos", []) if ev.get("tipo") == "regravacao"]
+                if voltas and voltas[-1].get("tempo", 0.0) > self._tentativa_inicio:
+                    inicio = voltas[-1]["tempo"] - 0.3
+            self._tentativa_inicio = inicio
+            session.setdefault("_retomadas_visuais", []).append(
+                (round(self.engine.seconds, 2), "rapido" if self.tp_visual_retake else "principal"))
             return
         now_audio = self.engine.seconds
         rows = []
+        destaques = session.setdefault("_destaques", [])
         for unit in range(self._visual_last, min(visual, aligner.n)):
+            destaques.append((self.selected_section_index, unit, round(now_audio, 3), self._tentativa,
+                              round(self._tentativa_inicio, 3)))
             source, end = self._unit_times.get(unit, (None, None))
             if end is None and aligner.lidas[unit]:
-                source, end = "confirmada", aligner.lidas[unit][-1][2]
+                # só a leitura DESTA tentativa (nunca a de uma tentativa anterior)
+                recentes = [x for x in aligner.lidas[unit] if x[2] >= self._tentativa_inicio]
+                if recentes:
+                    source, end = "confirmada", recentes[-1][2]
             if end is None:
                 continue  # sem tempo conhecido: não é estimado
             delay = round(now_audio - end, 3)
-            session.setdefault("_latencias", []).append(delay)
+            if source == "vosk_estimado":
+                delay = ""  # fim estimado: medido depois contra o alinhamento definitivo
+            else:
+                session.setdefault("_latencias", []).append(delay)
             token = self.tp_tokens[aligner.token_de[unit]]["texto"] if self.tp_tokens else ""
-            rows.append({"hora": datetime.now().strftime("%H:%M:%S.%f")[:-3], "unidade": unit,
+            rows.append({"hora": datetime.now().strftime("%H:%M:%S.%f")[:-3], "tentativa": self._tentativa,
+                         "unidade": unit,
                          "palavra": token, "fonte": source, "fim_palavra_s": round(end, 3),
                          "tempo_gravado_s": round(now_audio, 3), "atraso_medido_s": delay,
                          "atraso_buffer_estimado_s": LATENCIA_BUFFER_ESTIMADA})
@@ -3354,6 +3940,9 @@ class RecordingPage(QWidget):
         text = (f"Latência visual medida ({len(values)} palavras): mediana {q(0.5):.2f} s · "
                 f"p90 {q(0.9):.2f} s · p95 {q(0.95):.2f} s · máx. {values[-1]:.2f} s "
                 f"(+ ~{LATENCIA_BUFFER_ESTIMADA:.2f} s estimados do buffer)")
+        stats = getattr(self.engine, "read_stats", None)
+        if stats and stats[0]:
+            text += f" · bloco de captura medido: {1000 * stats[1] / stats[0] / servicos_voz.TAXA_AMOSTRAGEM:.0f} ms"
         servicos_voz.LOG.info(text)
         self._log_event(text, "#D4DCE4")
 
@@ -3631,6 +4220,13 @@ class RecordingPage(QWidget):
                                           result["montagem"])
             except Exception:
                 servicos_voz.LOG.exception("Registrar continuidade da sessão %s", session["id"])
+            try:
+                if self.audio_config.get("montagem", "v3") == "v3" and servicos_voz.motor_vosk_disponivel():
+                    self._v3_start(session, sections_data)
+                else:
+                    self._v2_start(session, sections_data)
+            except Exception:
+                servicos_voz.LOG.exception("Iniciar montagem final da sessão %s", session["id"])
 
         status = "Sessão concluída" if not note else f"Sessão concluída ({note})"
         self._update_recording_entry(
@@ -3666,11 +4262,133 @@ class RecordingPage(QWidget):
         self._refresh_highlight(scroll=False)
 
     def fit_to_viewport(self, height):
-        """Teleprompter + controles ocupam exatamente a altura visível: ao
-        rolar a página até o fim, só eles ficam na tela."""
+        """Teleprompter + controles ocupam no máximo a altura visível. A altura
+        do painel é uma fração desse espaço: 0,83 por padrão ou a escolhida
+        pelo usuário na alça (salva em config_audio.json)."""
         controls = max(px(58), self.start_button.sizeHint().height())
-        target = height - controls - px(12) - px(16) - px(8)
-        self.reading_panel.setFixedHeight(max(px(380), int(target)))
+        self._tp_target_h = max(1, height - controls - px(12) - px(16) - px(8))
+        self._tp_apply_size()
+
+    # ------------------------------------------------------------------
+    # Teleprompter redimensionável (alça). Só muda as dimensões do painel:
+    # rolagem, destaque, reconhecimento e gravação não são tocados.
+    # ------------------------------------------------------------------
+    def _tp_saved_fractions(self):
+        def fraction(key, default):
+            try:
+                value = float(self.audio_config.get(key, default))
+            except (TypeError, ValueError):
+                return default
+            return min(1.0, max(0.05, value))
+        return (fraction("teleprompter_altura_frac", TELEPROMPTER_FATOR_ALTURA),
+                fraction("teleprompter_largura_frac", TELEPROMPTER_FRACAO_LARGURA))
+
+    def _tp_limits(self):
+        """(alt. mín., alt. máx., larg. mín., larg. máx., larg. disponível): nunca
+        menor que o necessário para cabeçalho, setas e aviso; nunca maior que o
+        espaço visível (altura) nem que a coluna da página (largura)."""
+        panel = self.reading_panel
+        min_h = max(px(TELEPROMPTER_ALTURA_MINIMA), panel.minimumSizeHint().height())
+        max_h = max(min_h, self._tp_target_h or min_h)
+        available = self.narration_panel.width() if self.narration_panel.width() > px(100) else 0
+        min_w = max(px(TELEPROMPTER_LARGURA_MINIMA), panel.minimumSizeHint().width())
+        max_w = max(min_w, available) if available else QWIDGETSIZE_MAX
+        return min_h, max_h, min_w, max_w, available
+
+    def _tp_apply_size(self):
+        if self._tp_target_h is None:
+            return
+        min_h, max_h, min_w, max_w, available = self._tp_limits()
+        height = int(round(self._tp_target_h * self.tp_height_frac))
+        self.reading_panel.setFixedHeight(min(max_h, max(min_h, height)))
+        self._tp_apply_width()
+
+    def _tp_apply_width(self):
+        min_h, max_h, min_w, max_w, available = self._tp_limits()
+        if not available or self.tp_width_frac >= 0.999:
+            width = QWIDGETSIZE_MAX
+        else:
+            width = min(max_w, max(min_w, int(round(available * self.tp_width_frac))))
+        if self.reading_panel.maximumWidth() != width:
+            self.reading_panel.setMaximumWidth(width)
+
+    def _tp_capture_anchor(self):
+        """Guarda a palavra atual (ou a primeira visível) e sua altura relativa
+        na área de texto, para mantê-la no mesmo lugar depois de redimensionar."""
+        if not self.tp_tokens:
+            return None
+        viewport = self.teleprompter.viewport()
+        if self.tp_current_token is not None:
+            position = self.tp_tokens[self.tp_current_token]["inicio"]
+        else:
+            position = self.teleprompter.cursorForPosition(QPoint(px(4), px(4))).position()
+        cursor = QTextCursor(self.teleprompter.document())
+        cursor.setPosition(position)
+        y = self.teleprompter.cursorRect(cursor).top()
+        ratio = min(0.85, max(0.0, y / max(1, viewport.height())))
+        return position, ratio
+
+    def _tp_restore_anchor(self):
+        anchor = self._tp_anchor
+        if anchor is None or not self.tp_tokens:
+            return
+        if self.scroll_animation is not None and \
+                self.scroll_animation.state() == QAbstractAnimation.State.Running:
+            return  # a rolagem automática já está levando o texto ao lugar certo
+        position, ratio = anchor
+        cursor = QTextCursor(self.teleprompter.document())
+        cursor.setPosition(min(position, max(0, self.teleprompter.document().characterCount() - 1)))
+        bar = self.teleprompter.verticalScrollBar()
+        y = self.teleprompter.cursorRect(cursor).top() + bar.value()
+        target = int(y - ratio * self.teleprompter.viewport().height())
+        bar.setValue(max(bar.minimum(), min(bar.maximum(), target)))
+
+    def _tp_resize_start(self):
+        self._tp_drag = (self.reading_panel.width(), self.reading_panel.height())
+        self._tp_anchor = self._tp_capture_anchor()
+
+    def _tp_resize_drag(self, dx, dy):
+        if self._tp_drag is None or self._tp_target_h is None:
+            return
+        start_w, start_h = self._tp_drag
+        min_h, max_h, min_w, max_w, available = self._tp_limits()
+        height = min(max_h, max(min_h, start_h + dy))
+        self.tp_height_frac = height / self._tp_target_h
+        if available:
+            width = min(max_w, max(min_w, start_w + dx))
+            self.tp_width_frac = 1.0 if width >= available - 1 else width / available
+        self._tp_apply_size()
+
+    def _tp_resize_end(self):
+        if self._tp_drag is None:
+            return
+        self._tp_drag = None
+        self._tp_save_size()
+        QTimer.singleShot(30, self._tp_finish_anchor)
+
+    def _tp_finish_anchor(self):
+        self._tp_restore_anchor()
+        self._tp_anchor = None
+        if self.session is not None:
+            self._auto_scroll()  # respeita a pausa de rolagem manual, como sempre
+
+    def _tp_resize_reset(self):
+        """Duplo clique na alça: volta ao tamanho padrão."""
+        self._tp_drag = None
+        self._tp_anchor = self._tp_capture_anchor()
+        self.tp_height_frac = TELEPROMPTER_FATOR_ALTURA
+        self.tp_width_frac = TELEPROMPTER_FRACAO_LARGURA
+        self._tp_apply_size()
+        self._tp_save_size()
+        QTimer.singleShot(30, self._tp_finish_anchor)
+
+    def _tp_save_size(self):
+        self.audio_config["teleprompter_altura_frac"] = round(self.tp_height_frac, 4)
+        self.audio_config["teleprompter_largura_frac"] = round(self.tp_width_frac, 4)
+        try:
+            servicos_voz.salvar_config_audio(self.store.directory, self.audio_config)
+        except OSError:
+            pass  # o tamanho continua valendo nesta execução
 
     def _show_reading_area(self):
         """Durante a gravação, leva teleprompter e controles para a área visível."""
@@ -3753,6 +4471,13 @@ class RecordingPage(QWidget):
         self.engine.shutdown()
         self.recognizer.stop()
         self.fast_tracker.stop()
+        # análise definitiva em andamento: espera terminar (alguns segundos) para
+        # não perder a montagem final; depois disso o processo é encerrado
+        for job in list(self._v3_jobs.values()):
+            runner = job.get("runner")
+            if runner is not None and runner.running:
+                runner._process.waitForFinished(60000)
+                runner.cancel()
 
 class PlaceholderPage(QWidget):
     def __init__(self, name, description):

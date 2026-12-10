@@ -21,6 +21,7 @@ decodifica a janela mais recente, sem acumulo.
 """
 
 import json
+import os
 import queue
 import sys
 import threading
@@ -35,6 +36,8 @@ from reconhecedor_tempo_real import TAXA, Reamostrador, emitir, leitor, log  # n
 MODELO = "base"
 JANELA = 3.0
 PASSO = 0.45  # decisao do usuario 07/12/2026: divide menos a GPU com o reconhecedor principal
+# medicao controlada (simulador de latencia): ACOMPANHADOR_PASSO sobrepoe o valor padrao
+PASSO = float(os.environ.get("ACOMPANHADOR_PASSO", PASSO))
 PARAMETROS = dict(language="pt", beam_size=1, word_timestamps=True, vad_filter=False,
                   condition_on_previous_text=False, temperature=0.0, max_new_tokens=40)
 

@@ -3,7 +3,32 @@
 
 Você está continuando um projeto existente de aplicação desktop para Windows chamado **Fábrica de Vídeos — Arquivo Restrito**.
 
-## 0. SITUAÇÃO EM 07/12/2026 — LEIA PRIMEIRO
+## 0. SITUAÇÃO EM 09/12/2026 (NOITE) — LEIA PRIMEIRO
+
+- Arquitetura por responsabilidade (STATUS, seção 0-F): **Motor A** visual = `reconhecimento/acompanhador_vosk.py` (Vosk, gramática do roteiro, CPU; nunca decide cortes); **Motor B** = reconhecedor principal Large-v3-Turbo + alinhador aprovado (INALTERADOS); **Motor C** = `reconhecimento/alinhador_definitivo.py` + `montagem_v3.py`, rodando depois de "Encerrar Sessão".
+- Teste prático do usuário (09/12, noite): o pequeno atraso do destaque amarelo foi **aceito provisoriamente** — não mexer no Motor A sem novo pedido. Teleprompter reduzido para 83% do espaço visível (`TELEPROMPTER_FATOR_ALTURA` em `app.py`), a pedido, por causa do monitor pequeno.
+- Teleprompter redimensionável pela alça do canto inferior direito (STATUS, seção 0-H). O tamanho escolhido fica em `config_audio.json` (`teleprompter_altura_frac`, `teleprompter_largura_frac`). Teste: `.venv\Scripts\python.exe testes\test_teleprompter_redimensionavel.py 1366 768 1.148` (usa cópia temporária dos dados).
+- Tudo AGUARDA A HOMOLOGAÇÃO do usuário (ouvir as `*.montagem_v3.wav` e nova gravação real). V1 e V2 continuam sendo geradas/preservadas para comparação.
+- Dependências novas (só no `venv_reconhecimento`): `vosk`; modelo em `03_MODELOS_IA/vosk/vosk-model-small-pt-0.3`. Sem eles, o app volta sozinho ao Whisper base (visual) e à V2 (montagem).
+- Antes de mexer em montagem, reconhecimento ou teleprompter, rodar (dentro de `01_PROGRAMA`):
+  `.venv\Scripts\python.exe -m unittest testes\test_regressao_montagem.py testes\test_continuidade.py testes\test_montagem_v2.py testes\test_montagem_v3.py`
+  `.venv\Scripts\python.exe testes\comparar_v3.py` (V1 × V2 × V3 nas gravações reais, sem gravar arquivos)
+  `set MOTOR_VISUAL=vosk` + `.venv\Scripts\python.exe testes\simular_latencia_app.py <wav> 1 10 <rotulo>` (latência real de ponta a ponta)
+  `.venv\Scripts\python.exe -m unittest testes\test_replay_ao_vivo.py` (reconhecedor principal idêntico; usa a GPU)
+  `..\02_FERRAMENTAS\venv_reconhecimento\Scripts\python.exe testes\verificar_montagens_ouvido.py` (conferência de ouvido V1/V2/V3; usa a GPU)
+- Próxima tarefa: o usuário ouve `audio_20261209_203314.montagem_v3.wav` e faz uma nova gravação real; enviar o `01_PROGRAMA/logs/latencia_definitiva_*.csv` gerado ao encerrar.
+
+## 0-ANTERIOR-2. SITUAÇÃO EM 09/12/2026 (TARDE)
+
+- A **montagem V2** (`01_PROGRAMA/montagem_v2.py`) foi implementada ao lado da V1 e AGUARDA A AUDIÇÃO DO USUÁRIO. A V1 (`compor_montagem`) continua intocada e é gerada sempre.
+- Antes de mexer em montagem, reconhecimento ou teleprompter, rodar (dentro de `01_PROGRAMA`):
+  `.venv\Scripts\python.exe -m unittest testes\test_regressao_montagem.py testes\test_continuidade.py testes\test_montagem_v2.py`
+  `.venv\Scripts\python.exe testes\test_replay_ao_vivo.py`
+  `.venv\Scripts\python.exe testes\comparar_montagens.py` (V1 × V2 nas gravações reais, sem gravar arquivos)
+  `.venv\Scripts\python.exe testes\simular_latencia_app.py <wav> 1` (latência de ponta a ponta)
+- Detalhes, causas e números: STATUS_PROJETO.md, seção 0-E.
+
+## 0-ANTERIOR. SITUAÇÃO EM 07/12/2026
 
 - A montagem automática aprovada usa as palavras do RECONHECIMENTO AO VIVO, porque o botão "Encerrar Sessão" pula a passagem final (ver STATUS, seção 0-C). Não alterar os parâmetros ao vivo (beam 5, intervalo 0,8 s, janela 12 s) sem nova aprovação e novo teste da montagem.
 - As Fases B–G (STATUS, seção 0-D) foram implementadas e testadas automaticamente, mas AGUARDAM A HOMOLOGAÇÃO do usuário.

@@ -2,7 +2,35 @@
 
 Este roadmap distingue preparação, código existente, implementação funcional e validação. Marcar uma tarefa como concluída somente quando houver evidência suficiente.
 
-## ETAPA ATUAL — FASES B–G DO ESTÚDIO (07/12/2026, 2ª etapa)
+## ETAPA ATUAL — MOTORES A/B/C E MONTAGEM FINAL V3 (09/12/2026, noite)
+
+- [x] Avaliação de tecnologias nas gravações reais (Whisper base × Vosk livre × Vosk com gramática do roteiro).
+- [x] Motor A (visual): Vosk restrito ao roteiro na CPU; retomada visual por frase; reserva Whisper base.
+- [x] Motor C (definitivo, ao encerrar a sessão): alinhamento do áudio completo + montagem V3 por seleção positiva + validação; consolidado V3; reserva V2.
+- [x] Latência real medida contra o fim preciso das palavras (`logs/latencia_definitiva_*.csv`).
+- [x] Teleprompter 8,7–9,1% mais baixo (altura real medida em 3 tamanhos de janela).
+- [x] Teste prático do usuário: pequeno atraso do destaque amarelo ACEITO PROVISORIAMENTE; teleprompter reduzido mais ~11% (fator 0,83) para caber junto com o painel de acompanhamento em monitor pequeno.
+- [x] Teleprompter redimensionável pela alça (altura/largura, memorizado, duplo clique = padrão); testes automáticos e durante gravação simulada OK.
+- [ ] Usuário testa a alça numa gravação real (monitor pequeno).
+- [x] Testes: 12 de aceitação V3 (casos 1–8), suíte completa, 6 gravações reais (V1×V2×V3), simulação de latência no app real em 2 gravações (antes × depois), continuidade no app, replay do reconhecedor principal idêntico, conferência de ouvido V1×V2×V3, originais intactos (SHA-256).
+- [ ] Usuário ouve as `*.montagem_v3.wav` e o `relato_1_consolidado_v3_*.wav`.
+- [ ] Nova gravação real com erro, retomadas, comentário fora do roteiro e pausa; enviar `logs/latencia_definitiva_*.csv` e o `estudio.log`.
+- [ ] Decidir: V3 como montagem oficial (hoje V1, V2 e V3 coexistem; a V3 é a indicada em "Para revisar").
+- [ ] Futuro: aplicar os mesmos pontos de corte (em amostras, no JSON da V3) ao vídeo.
+
+## ETAPA ANTERIOR — MONTAGEM V2 E TELEPROMPTER (09/12/2026)
+
+- [x] Montagem V2 isolada (trecho coerente, cortes no silêncio, refino nas emendas, sinalização para revisão).
+- [x] V2 automática no app + consolidado V2 entre sessões.
+- [x] Medição de latência por tentativa; destaque não congela com o principal lento; retomada visual rápida.
+- [x] Testes: 28 automáticos, replay idêntico, comparação V1×V2 nas 5 gravações reais, simulação de latência no app real.
+- [ ] Usuário ouve as V2 e aprova (ou aponta) os cortes.
+- [ ] Novo teste real: enviar `logs/latencia_palavras_*.csv` e o `estudio.log` (bloco de captura medido).
+- [ ] Decidir: limitar a decodificação do reconhecedor principal no silêncio (travamentos de 4–9 s) — exige novo teste da V1.
+- [ ] Decidir: V2 como montagem padrão (após aprovação).
+- [ ] Futuro: integrar câmera usando os cortes da V2 (tempos em amostras já gravados no JSON).
+
+## ETAPA ANTERIOR — FASES B–G DO ESTÚDIO (07/12/2026, 2ª etapa)
 
 - [x] B: destaque só nas letras; latência por palavra; acompanhamento rápido na GPU (com liga/desliga).
 - [x] C: menu fixo, cabeçalho rolando, painel horizontal, teleprompter em largura total.

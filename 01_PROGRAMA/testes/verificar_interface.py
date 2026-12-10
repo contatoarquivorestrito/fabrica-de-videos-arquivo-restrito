@@ -88,6 +88,11 @@ def main():
                                                   pagina.reading_panel.width()]
     relatorio["viewport_altura_largura"] = [scroll.viewport().height(), scroll.viewport().width()]
     relatorio["rolagem_max"] = scroll.verticalScrollBar().maximum()
+    # area REAL do texto do teleprompter (o que o narrador ve) e controles
+    relatorio["texto_teleprompter_altura_largura"] = [pagina.teleprompter.height(), pagina.teleprompter.width(),
+                                                      pagina.teleprompter.viewport().height()]
+    relatorio["fonte_teleprompter_pt"] = pagina.teleprompter.font().pointSizeF()
+    relatorio["botao_iniciar_y_altura"] = [g(pagina.start_button).y(), pagina.start_button.height()]
 
     # estabilidade: medidores, estados e mensagens nao podem mover as caixas
     caixas = {"audio": pagina.audio_level_label.parentWidget(), "acompanhamento": pagina.narration_panel,

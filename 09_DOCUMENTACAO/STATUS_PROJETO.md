@@ -1,7 +1,92 @@
 # FABRICA DE VIDEOS — ARQUIVO RESTRITO
 # STATUS OFICIAL DO PROJETO
 
-Atualizado em: 07/12/2026 (seções 0-D e 0-C); demais seções de 26/11/2026.
+Atualizado em: 09/12/2026 (seções 0-F e 0-E); 07/12/2026 (0-D, 0-C); demais seções de 26/11/2026.
+
+## 0-H. TELEPROMPTER REDIMENSIONÁVEL PELA ALÇA (09/12/2026, noite) — AGUARDANDO TESTE DO USUÁRIO
+
+- Alça (três traços diagonais) no canto inferior direito do teleprompter: arrastar muda altura, largura ou as duas, em tempo real; duplo clique volta ao padrão. Só o painel muda de tamanho (não a janela); ele continua no mesmo lugar.
+- Tamanho memorizado em `config_audio.json` (pasta de dados do programa, `%LOCALAPPDATA%`), como fração do espaço disponível.
+- Limites: altura mínima `px(230)` (texto ≥ 2 linhas, cabeçalho e setas visíveis), máxima = espaço visível (botões nunca saem da tela); largura de `px(640)` até a coluna inteira.
+- Resultados (`test_teleprompter_redimensionavel.py`, 1366×768 escala 1,0 e 1,148; 1920×1020 escala 1,148): 0 falhas. Vertical, horizontal e diagonal medidos ao pixel; borda esquerda fixa; palavra atual sempre visível; cores do destaque, posição da leitura e fonte idênticas; roda do mouse e setas rolam; rolagem automática leva a palavra a 1/3; janela redimensionada mantém a proporção; mesmo tamanho após fechar e reabrir; duplo clique = padrão. Reduzindo a altura, o painel "Acompanhamento do Texto" visível com a página rolada até o fim passa de ~106 para ~256 px (1366×768).
+- Durante a gravação (simulação no app real, Vosk + Large-v3-Turbo, gravação 09/12 20:33, 32 arrastes a cada 1,5 s): 0 sessões reiniciadas, 0 motores parados, 0 alterações na leitura pelo arraste, palavra atual visível em 31/31 verificações, 69 palavras lidas (igual à referência sem arraste), montagem V3 idêntica à referência. Latência: mediana 0,335 s (referência 0,32 s), P90 0,65 (0,63); máx. 2,7 s (variação já vista antes na hesitação "E… Mas…").
+- Tamanho padrão igual ao anterior (área do texto 452 px em 1366×768 escala 1,148; 631 px em 1920×1020).
+
+## 0-G. AJUSTE 09/12/2026 (noite) — TELEPROMPTER MAIS BAIXO; ATRASO DO DESTAQUE ACEITO PROVISORIAMENTE
+
+- Teste prático do usuário: o pequeno atraso do destaque amarelo ainda existe, mas foi **aceito provisoriamente pelo usuário**. Funcionamento atual preservado (Vosk, Faster-Whisper, Motor A, montagem V3, cortes e parâmetros de reconhecimento sem alteração).
+- Teleprompter: `TELEPROMPTER_FATOR_ALTURA` 0,92 → 0,83 e altura mínima `px(350)` → `px(300)` em `app.py`. Área do texto medida: 709 → 631 px (1920×1020, escala 1,148), 506 → 448 px (1366×768), 510 → 452 px (1366×768, escala 1,148) — cerca de 11% menor. Largura, fonte, cores, botões, rolagem automática e manual inalterados; destaque só nas letras, caixas estáveis, medidores iguais, outras páginas sem rolagem.
+- Com a página rolada até o teleprompter (1366×768), aparecem cerca de 106 px do painel "Acompanhamento do Texto" (antes ~48 px).
+- Backup: `08_BACKUPS/ANTES_AJUSTE_TELEPROMPTER_20261209_213814` (SHA-256).
+
+## 0-F. ATUALIZAÇÃO 09/12/2026 (noite) — MOTORES A/B/C: TELEPROMPTER POR GRAMÁTICA E MONTAGEM FINAL V3 (AGUARDANDO HOMOLOGAÇÃO)
+
+A gravação real `audio_20261209_203314` REPROVOU a V2: a montagem dizia "…disponível. O | O imóvel era antigo…" (o "O" da tentativa abandonada + o "O" da tentativa nova) e o destaque continuava lento. Backup antes de qualquer alteração: `08_BACKUPS/ANTES_MISSAO_MOTORES_20261209_204437` (21 arquivos, SHA-256 verificado; inclui `pip_freeze_venv_reconhecimento_antes.txt`).
+
+Causas comprovadas:
+- O reconhecimento ao vivo (Whisper) **não transcreve sílabas soltas e hesitações** e estica o início das palavras sobre a pausa anterior ("O" 21,57–22,85 s; o som real do "O" está em 22,77 s). A V2 dependia desses tempos para decidir onde cada tentativa começa → enxertou o "O" antigo.
+- O acompanhador visual Whisper base decodifica uma janela de 3 s a cada 0,45 s na GPU: pinta as palavras em pares e disputa a placa com o reconhecedor principal (inferência do principal 0,72 → 0,95 s com ele ligado).
+- Retomada visual: a regra exigia que o trecho relido terminasse 2 palavras atrás do destaque (proteção necessária para as janelas repetidas do Whisper) → "O imóvel era antigo" relido logo antes do destaque não voltava.
+
+Tecnologias avaliadas (mesmas gravações reais; nenhuma API externa; nada enviado para fora):
+- Whisper base (atual): mediana real 0,86 s, P90 1,82 s.
+- Vosk/Kaldi pt pequeno (31 MB, Apache-2.0, alphacephei.com) **sem gramática**: mediana 0,56 s, mas só ~70% das palavras → descartado.
+- Vosk com palavras parciais com tempo (`SetPartialWords`): tempos chegam ~1,5 s atrasados → descartado.
+- **Vosk com gramática do roteiro** (sequências de até 4 palavras do texto, com acentos): mediana 0,33–0,35 s, P90 0,55–0,58 s, ~95% das palavras, <1 ms de CPU por bloco de 100 ms, sem GPU → **escolhido para o Motor A**. O mesmo, offline sobre o áudio completo, dá início/fim de cada palavra com ~30 ms de precisão e não cria palavras para fragmentos/comentários → **escolhido para o Motor C**.
+- wav2vec2/torch para alinhamento forçado: não instalado (vários GB, sem necessidade após o resultado acima).
+
+Arquitetura por responsabilidade:
+- **Motor A — acompanhamento visual** (`reconhecimento/acompanhador_vosk.py`, CPU): fluxo restrito ao roteiro do relato (o app envia o roteiro ao iniciar e ao trocar de relato). Texto parcial a cada 100 ms; fala fora do roteiro não vira palavra (não avança). Retomada visual: a frase em curso que relê um trecho destacado antes dela volta o destaque (qualquer distância); a retomada precisa terminar na palavra mais recente (evita falsa retomada quando o narrador omite uma palavra); depois da retomada, palavras da tentativa anterior ainda na janela são ignoradas. Reserva automática: se o Vosk falhar, volta o Whisper base. **Nunca decide cortes.**
+- **Motor B — reconhecimento e tentativas ao vivo**: reconhecedor principal Large-v3-Turbo **inalterado** + alinhador de leitura aprovado (tentativas, regravações, saltos, continuidade).
+- **Motor C — análise definitiva ao clicar "Encerrar Sessão"** (`reconhecimento/alinhador_definitivo.py`, processo separado): alinha o áudio ORIGINAL COMPLETO ao roteiro por gramática → `<audio>.alinhamento_definitivo.json`. Em seguida `montagem_v3.py`: as palavras definitivas (+ palavras do roteiro ouvidas ao vivo onde o alinhamento ficou sem palavra, ex.: "aloguei") passam pelo mesmo alinhador aprovado; o planejador acústico da V2 escolhe a última tentativa válida com tolerância de 0,10 s (medido: início da palavra × início do som, mediana 0,00 s, p90 0,06 s); **seleção positiva**: som entre duas palavras consecutivas do roteiro que não é palavra do roteiro é retirado; se faltar palavra entre elas, o som é mantido e sinalizado; respiração fraca preservada; validação final (corte com som, palavra duplicada). Gera `<audio>.montagem_v3.wav/.json` e `relato_N_consolidado_v3_<data>.wav` (nunca sobrescreve). Se o Motor C falhar, a V2 é gerada como reserva. A V1 continua sendo gerada como antes.
+- Latência REAL: o app registra o instante de cada destaque; depois do Motor C grava `logs/latencia_definitiva_<sessão>.csv` (destaque − fim preciso da palavra) e o resumo no log.
+
+Teleprompter: altura do painel reduzida para 92% do espaço visível (mínimo 380 → 350 px). Altura REAL da área de texto medida: 1920×1020 834 → 761 px (−8,75%); 1600×900 714 → 651 px (−8,8%); 1366×768 582 → 529 px (−9,1%). Largura, fonte, cores, rolagem e controles inalterados.
+
+Resultados (09/12/2026):
+- Montagem nas 6 gravações reais, mesmo juiz para V1/V2/V3 (alinhamento definitivo + ilhas de som): V3 com **0 cortes com som, 0 palavras de tentativa antiga, 0 palavras duplicadas e 0 sons sem palavra do roteiro em todas**. Gravação reprovada: V1 e V2 tinham "O" duplicado (V1 também 2 cortes com som e 1 som sem palavra); V3: "…disponível. | O imóvel era antigo, mas…" inteiro da última tentativa. Sinalizados para revisão (fala colada, sem pausa para cortar): "em" no lugar de "e" (2 gravações), "e" acrescentado, "onde" omitido.
+- 12 testes de aceitação V3 (casos 1–8 do pedido + hesitação interna retirada + respiração mantida + palavra não reconhecida mantida + nunca sobrescrever): OK. Suíte completa (golden V1, continuidade, V2, V3): OK.
+- Latência de ponta a ponta no app real (gravação reprovada, tempo real, contra o fim preciso da palavra): antes média 1,00 / mediana 0,86 / P90 1,82 / P95 2,49 / máx. 3,38 s → **depois média 0,35 / mediana 0,32 / P90 0,58 / P95 0,73 / máx. 2,81 s** (o máximo é uma hesitação "E... Mas..."). Segunda gravação (09/12 18:20, 76 s, 6 retomadas): Whisper média 0,80 / mediana 0,73 / P90 1,38 / P95 1,53 / máx. 3,54 s → **Vosk média 0,37 / mediana 0,35 / P90 0,62 / P95 0,82 / máx. 1,55 s**.
+- Retomadas (replay das mensagens do Motor A): 07/12 23:41 → 7 de 7 detectadas, 1,0–1,3 s após o início da retomada, sem falsas; 09/12 20:33 → 2 de 2; 09/12 18:20 → 6 de 7 (a não detectada relia só 2 palavras: fica com o principal).
+- Recursos (12 núcleos, RTX 2050 4 GB): Motor A 0,3% da CPU total (máx. 3,8%), ~65 MB RAM, sem GPU; Motor C 2–4 s por sessão, ~4% CPU, até 152 MB; reconhecedor principal 377 MB RAM; GPU média 39%, VRAM média 1,3 GB (pico 2,3 GB de 4 GB).
+- Gravações originais e montagens anteriores: 51 arquivos conferidos por SHA-256 depois de gerar as V3 e de novo ao final de todos os testes (inalterados).
+- Conferência independente "de ouvido" (`testes/verificar_montagens_ouvido.py`: Large-v3-Turbo transcreve cada montagem e compara com o roteiro): V3 com **0 palavras sobrando ou duplicadas nas 6 gravações**; únicos desvios são da própria fala ("onde" omitido em 07/12 23:41; "aluguei" mal pronunciado em 09/12 20:33). Na gravação reprovada, a V1 tinha "O imóvel" sobrando (duplicação). Resultado: `testes/resultados/verificacao_ouvido_v1_v2_v3.json`.
+- Replay determinístico do reconhecedor principal (`test_replay_ao_vivo.py`): **idêntico** à referência (62 palavras, GPU). Continuidade no app (`simular_continuidade_app.py`): Iniciar → Continuar após encerrar incompleto e após reabrir, posição salva, consolidado V3 gerado com as 2 sessões sem sobreposição.
+
+Instalado (autorizado pelo usuário; fontes oficiais; disco D): pacote `vosk 0.3.45` (PyPI, Apache-2.0) no `venv_reconhecimento` — só acrescentou `vosk`, `srt`, `websockets`, `requests`, `urllib3`, `certifi`, `charset-normalizer` (nenhum pacote existente alterado); modelo `03_MODELOS_IA/vosk/vosk-model-small-pt-0.3` (31 MB). Nenhum dos dois vai para o GitHub (`03_MODELOS_IA/` está no .gitignore).
+
+Limitações e pendências:
+- Palavras que o narrador pronuncia muito diferente do roteiro ou números colados a letras ("23h") não entram na gramática: o Motor A não as destaca na hora (o principal confirma) e o Motor C usa o tempo do reconhecimento ao vivo.
+- Fala colada sem nenhum vale de energia entre fragmento e palavra: o corte vai para o início preciso da palavra e o ponto é SINALIZADO.
+- Retomadas de menos de 3 palavras não voltam o destaque pelo Motor A.
+- Homologação pelo usuário: ouvir as `*.montagem_v3.wav` e fazer nova gravação real.
+
+## 0-E. ATUALIZAÇÃO 09/12/2026 — MONTAGEM V2 E CORREÇÕES DO TELEPROMPTER (AGUARDANDO HOMOLOGAÇÃO)
+
+O teste real de 09/12 (`audio_20261209_182011`) REPROVOU a versão anterior (mistura de tentativas, cortes no meio de palavras, destaque atrasado). Backup: `08_BACKUPS/ANTES_MONTAGEM_V2_20261209_182810` (SHA-256 verificado).
+
+Causas comprovadas:
+- **Montagem V1** escolhe a tentativa PALAVRA POR PALAVRA: palavra ausente na tentativa nova é buscada numa tentativa antiga (ex.: "vida" da tentativa errada inserida na correta; unidades 11 e 51 do teste de 09/12).
+- Cortes por **margens fixas** (0,10/0,14 s) sobre tempos do reconhecimento ao vivo, que erram 0,1–1 s (o Whisper inclui a pausa anterior no início da palavra: "O" 32,86–34,08 s com o som em 34,01 s). V1: 22 cortes com som em 5 gravações.
+- Palavra solta de frase errada ("para…") tratada como retomada.
+- Segunda passagem do arquivo inteiro "limpa" as tentativas abandonadas (31 palavras contra 62 ao vivo): serve só como prova de que uma palavra foi falada, não para achar retomadas.
+- **Medição de latência**: em releituras comparava a nova pintura com a PRIMEIRA leitura (atrasos falsos de 8–19 s).
+- **Destaque congelado** quando o reconhecedor principal demora: o limite de 12 palavras era contado a partir da posição confirmada.
+- **Travamentos do reconhecedor principal** (4–9 s) acontecem também com o acompanhamento rápido DESLIGADO (provável decodificação longa no silêncio final). Não corrigido (afeta a fonte da V1).
+
+Implementado:
+- `01_PROGRAMA/montagem_v2.py` (novo): escolha por trecho coerente (a última tentativa vale por inteiro), descarte de fragmentos isolados, cortes no silêncio medido no áudio (envelope de 10 ms, limiar 40 dB abaixo da fala), refino dos tempos nas emendas por transcrição de janelas curtas (comando novo e aditivo `trechos` do reconhecedor principal), pausas pela pontuação, respiração preservada, crossfade 12 ms no silêncio. Classifica palavras ausentes: "falada, não detectada ao vivo" / "possível omissão" / "troca". Sinaliza "emenda sem pausa", "fala fora do roteiro". Nunca inventa palavras. Gera `<audio>.montagem_v2.wav/.json`, `<audio>.segunda_passagem.json` e `relato_N_consolidado_v2_<data>.wav` (nunca sobrescreve).
+- App: ao encerrar, a V1 é gerada como antes; a V2 roda em segundo plano (segunda passagem + refino) e o resultado aparece em "Para revisar".
+- Teleprompter: medição por tentativa (coluna `tentativa`); bloco de captura MEDIDO no log; limite de 12 palavras relativo à posição visual; retomada detectada também pelo acompanhamento rápido (volta do destaque sem esperar o principal; desfaz em 5 s se não confirmada).
+
+Testes (09/12/2026):
+- 28 testes OK: golden V1 idêntico, continuidade, 12 testes V2 sintéticos (retomada após silêncio, imediata/colada, 3+ tentativas, palavra interrompida, fora do roteiro, não reconhecida falada x omitida, troca, respiração, início do Whisper com pausa absorvida, fragmento isolado, continuidade entre sessões, nunca sobrescrever).
+- Replay do reconhecedor ao vivo idêntico à referência; interface estável; compilação nos dois venvs.
+- Gravações reais (V1 → V2): cortes com som 1→0, 1→0, 3→0, 8→0, 9→0; palavras de tentativa antiga 0, 0, 0, 1→0, 2→0. Originais e montagens antigas conferidos por SHA-256 (inalterados).
+- Latência (simulação de ponta a ponta no app real, gravação real em tempo real, medição corrigida): teste 09/12 com rápido ligado mediana 0,63 s, P90 1,61, P95 2,01, máx. 3,82; desligado mediana 0,78 s (só 41 palavras mensuráveis). Palavra mais recente de cada atualização: mediana 0,41 s. Meta < 0,5 s NÃO atingida para todas as palavras; passo 0,30 s rejeitado (principal 0,73→1,08 s, 4 travamentos).
+
+Pendências: homologação pelo usuário (ouvir as V2); medir o bloco real de captura no próximo teste; travamentos do principal; "Encerrar Sessão" ainda pula a passagem final da V1 (decisão do usuário).
+
 
 ## 0-D. ATUALIZAÇÃO 07/12/2026 (2ª etapa) — FASES B–G (AGUARDANDO HOMOLOGAÇÃO DO USUÁRIO)
 

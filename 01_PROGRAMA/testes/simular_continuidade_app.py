@@ -138,6 +138,11 @@ def main():
     rel["progresso"] = pagina.reading_progress_label.text()
     gravar_sessao(qt, pagina, CORTE, SESSAO["duracao_s"])
     rel["botao_apos_sessao_2"] = pagina.start_button.text()
+    limite = __import__("time").monotonic() + 120  # analise definitiva (Motor C) em segundo plano
+    while (pagina._v3_jobs or pagina._v2_jobs) and __import__("time").monotonic() < limite:
+        qt.processEvents()
+        __import__("time").sleep(0.05)
+    rel["motor_c_concluido"] = not pagina._v3_jobs
 
     pasta = servicos_voz.pasta_gravacoes(projeto)
     dados = continuidade.carregar(continuidade.caminho_arquivo(pasta.parent))
@@ -151,6 +156,13 @@ def main():
     aprovadas = sorted({u for r in SESSAO["relatos"] for s in r["composicao"]["segmentos"]
                         for u in range(s["unidade_inicial"], s["unidade_final"] + 1)})
     rel["mesmas_unidades_da_montagem_aprovada"] = rel["consolidado_unidades"] == aprovadas
+    c3 = entrada.get("consolidado_v3") or {}
+    rel["consolidado_v3"] = Path(c3["arquivo"]).name if c3 else None
+    rel["consolidado_v3_unidades"] = len({u for s in c3.get("segmentos", [])
+                                          for u in range(s["unidade_inicial"], s["unidade_final"] + 1)})
+    rel["consolidado_v3_trechos"] = [(s["tomada"], s["unidade_inicial"], s["unidade_final"], Path(s["wav"]).name)
+                                     for s in c3.get("segmentos", [])]
+    rel["consolidado_v3_revisao"] = [(r["tipo"], r.get("palavra")) for r in c3.get("revisao", [])]
     rel["arquivos"] = sorted(p.name for p in pasta.iterdir())
     pagina.shutdown()
     janela.close()

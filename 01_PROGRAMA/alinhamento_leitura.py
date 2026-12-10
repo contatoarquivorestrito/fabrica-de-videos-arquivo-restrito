@@ -138,6 +138,29 @@ def preparar_referencia(paragrafos):
     return texto, tokens, unidades
 
 
+def palavras_gramatica(tokens, unidades):
+    """Palavra de cada unidade como o reconhecimento por gramatica (Vosk) a
+    conhece: minuscula, COM acentos, sem pontuacao (uma por unidade, mesma
+    ordem). Numeros e palavras compostas usam a forma normalizada da unidade."""
+    por_token = {}
+    for u in unidades:
+        por_token[u["token"]] = por_token.get(u["token"], 0) + 1
+    saida = []
+    posicao = {}
+    for u in unidades:
+        texto = tokens[u["token"]]["texto"].lower()
+        # palavras compostas (terça-feira): cada parte com seus acentos
+        partes = [p for p in re.split(r"[^\w]+", texto) if p and "_" not in p]
+        k = posicao.get(u["token"], 0)
+        posicao[u["token"]] = k + 1
+        candidata = partes[k] if len(partes) == por_token[u["token"]] and k < len(partes) else ""
+        if candidata and not any(c.isdigit() for c in candidata) and normalizar(candidata) == [u["n"]]:
+            saida.append(candidata)
+        else:
+            saida.append(u["n"])
+    return saida
+
+
 def expandir_hipotese(palavras):
     """Palavras do reconhecedor -> unidades normalizadas com tempos."""
     unidades = []
@@ -505,6 +528,31 @@ def acompanhar_continuidade(ref, cursor, palavras, recuo=6, avanco=12, prob_min=
             fim = min(caminho[-1][0] + 1, cursor + avanco)
             if fim > melhor[0]:
                 melhor = (fim, {u: e for u, e in caminho if cursor <= u < fim})
+    return melhor
+
+
+def detectar_retomada(ref, posicao, palavras, recuo=30, minimo=3, prob_min=0.5, tolerar_final=True):
+    """Retomada vista pelo acompanhamento rapido (somente visual): as palavras
+    MAIS RECENTES da janela repetem, em sequencia, um trecho do roteiro que fica
+    claramente ATRAS da posicao visual. Exige `minimo` unidades seguidas
+    (similaridade >= 0.8) terminando na palavra mais recente (tolera 1 palavra
+    final incompleta; tolerar_final=False exige terminar na ultima palavra,
+    para motores que so entregam palavras inteiras) e pelo menos uma palavra de conteudo. Retorna
+    (inicio, fim, {unidade: fim_s}) ou None. Nao altera nenhum alinhador."""
+    hip = expandir_hipotese([w for w in palavras if float(w.get("p", 0.0)) >= prob_min])
+    cauda = hip[-8:]
+    melhor = None
+    for i in range(len(cauda)):
+        for p0 in range(max(0, posicao - recuo), max(0, posicao - minimo)):
+            k = 0
+            while i + k < len(cauda) and p0 + k < len(ref) and similaridade(cauda[i + k]["n"], ref[p0 + k]) >= 0.8:
+                k += 1
+            if k < minimo or i + k < len(cauda) - (1 if tolerar_final else 0) or p0 + k > posicao - 2:
+                continue
+            if not any(ref[u] not in STOPWORDS and len(ref[u]) >= 4 for u in range(p0, p0 + k)):
+                continue
+            if melhor is None or k > melhor[1] - melhor[0]:
+                melhor = (p0, p0 + k, {p0 + j: cauda[i + j]["e"] for j in range(k)})
     return melhor
 
 

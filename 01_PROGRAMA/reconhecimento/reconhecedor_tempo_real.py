@@ -403,6 +403,31 @@ def main():
                            duracao_audio_s=round(len(audio) / TAXA, 2),
                            tempo_s=round(time.perf_counter() - t0, 2),
                            parametros=dict(parametros), dispositivo=dispositivo, tipo=tipo, modelo=MODELO)
+                elif cmd == "trechos":
+                    # Montagem V2 (aditivo; nao toca o fluxo ao vivo): transcreve
+                    # janelas curtas do arquivo para refinar os tempos das
+                    # palavras nos pontos de emenda.
+                    try:
+                        audio = amb.carregar_audio_16k(dados["caminho"])
+                        janelas = []
+                        for t0, t1 in dados.get("janelas") or []:
+                            t0 = max(0.0, float(t0))
+                            trecho = audio[int(t0 * 16000):int(float(t1) * 16000)]
+                            palavras = []
+                            if len(trecho) >= 8000:
+                                segmentos, _info = modelo.transcribe(
+                                    trecho, language="pt", beam_size=5, word_timestamps=True,
+                                    vad_filter=False, condition_on_previous_text=False,
+                                    hotwords=parametros.get("hotwords"))
+                                for seg in segmentos:
+                                    for w in seg.words or []:
+                                        palavras.append({"w": w.word.strip(), "s": round(t0 + w.start, 3),
+                                                         "e": round(t0 + w.end, 3), "p": round(w.probability, 3)})
+                            janelas.append(palavras)
+                        emitir("trechos_resultado", id=dados.get("id"), janelas=janelas)
+                    except Exception as erro:
+                        log(traceback.format_exc())
+                        emitir("trechos_resultado", id=dados.get("id"), erro=f"{type(erro).__name__}: {erro}")
             if fluxo.ativo and fluxo.novo >= INTERVALO_DECODIFICACAO:
                 fluxo.decodificar()
         except Exception as erro:

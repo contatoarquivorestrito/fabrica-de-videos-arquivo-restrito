@@ -20,6 +20,7 @@ import re
 import struct
 import time
 import unicodedata
+import uuid
 import wave
 from array import array
 from datetime import datetime
@@ -43,6 +44,10 @@ PYTHON_RECONHECIMENTO = RAIZ / "02_FERRAMENTAS" / "venv_reconhecimento" / "Scrip
 SCRIPT_TRANSCRICAO = PASTA_PROGRAMA / "reconhecimento" / "transcrever_audio.py"
 SCRIPT_TEMPO_REAL = PASTA_PROGRAMA / "reconhecimento" / "reconhecedor_tempo_real.py"
 SCRIPT_ACOMPANHADOR = PASTA_PROGRAMA / "reconhecimento" / "acompanhador_rapido.py"
+# Motor A (acompanhamento visual) e Motor C (analise definitiva): Vosk/Kaldi, CPU
+SCRIPT_ACOMPANHADOR_VOSK = PASTA_PROGRAMA / "reconhecimento" / "acompanhador_vosk.py"
+SCRIPT_ALINHADOR_DEFINITIVO = PASTA_PROGRAMA / "reconhecimento" / "alinhador_definitivo.py"
+PASTA_MODELO_VOSK = RAIZ / "03_MODELOS_IA" / "vosk" / "vosk-model-small-pt-0.3"
 PASTA_MODELO = RAIZ / "03_MODELOS_IA" / "whisper" / "large-v3-turbo"
 
 TAXA_AMOSTRAGEM = 48000
@@ -442,6 +447,10 @@ class AudioEngine(QObject):
 
         self.levels.emit(rms_db, self.noise_floor)
         if self._wav is not None and not self.paused:
+            stats = getattr(self, "read_stats", None)
+            if stats is not None:
+                stats[0] += 1
+                stats[1] += len(samples)
             self._wav.writeframes(data)
             self.frames += len(samples)
             self.recorded_pcm.emit(data)
@@ -502,6 +511,7 @@ class AudioEngine(QObject):
         wav.setframerate(TAXA_AMOSTRAGEM)
         self._read()  # descarta o que estava no buffer antes do inicio
         self._wav = wav
+        self.read_stats = [0, 0, time.monotonic()]  # leituras, amostras, inicio (bloco de captura MEDIDO)
         self.path = path
         self.frames = 0
         self.paused = False
@@ -583,6 +593,7 @@ class RecognizerClient(QObject):
     paused_ack = Signal()
     stream_closed = Signal(str)
     file_result = Signal(dict)
+    windows_result = Signal(dict)       # comando "trechos" (montagem V2)
     error_occurred = Signal(str, bool)      # texto, fatal
     NOME = "Reconhecedor"
     SCRIPT = SCRIPT_TEMPO_REAL
@@ -693,6 +704,8 @@ class RecognizerClient(QObject):
             self.stream_closed.emit(str(msg.get("id")))
         elif evento == "arquivo_resultado":
             self.file_result.emit(msg)
+        elif evento == "trechos_resultado":
+            self.windows_result.emit(msg)
         elif evento == "aviso":
             LOG.warning("Reconhecedor: %s", msg.get("texto"))
             self.state_changed.emit(self.state, msg.get("texto", ""))
@@ -733,6 +746,7 @@ class FastTrackerClient(RecognizerClient):
     fast_words = Signal(dict)
     NOME = "Acompanhamento rápido"
     SCRIPT = SCRIPT_ACOMPANHADOR
+    motor = "whisper"
 
     def _dispatch(self, msg):
         if msg.get("evento") == "rapido":
@@ -740,6 +754,106 @@ class FastTrackerClient(RecognizerClient):
             self.fast_words.emit(msg)
         else:
             super()._dispatch(msg)
+
+
+def motor_vosk_disponivel():
+    """Motor A/C instalado? (pacote vosk no venv de reconhecimento + modelo pt)."""
+    pacote = RAIZ / "02_FERRAMENTAS" / "venv_reconhecimento" / "Lib" / "site-packages" / "vosk"
+    return (PASTA_MODELO_VOSK / "final.mdl").is_file() and pacote.is_dir()
+
+
+class VoskTrackerClient(FastTrackerClient):
+    """Motor A: acompanhamento visual em fluxo restrito ao roteiro (Vosk/Kaldi,
+    CPU, blocos de 100 ms). Somente visual, como o FastTrackerClient."""
+
+    NOME = "Acompanhamento rápido (Vosk)"
+    SCRIPT = SCRIPT_ACOMPANHADOR_VOSK
+    motor = "vosk"
+
+
+class DefinitiveAlignJob(QObject):
+    """Motor C: alinhamento definitivo do audio original completo ao roteiro
+    (processo separado no venv de reconhecimento). Somente leitura do WAV;
+    grava <audio>.alinhamento_definitivo.json (arquivo novo)."""
+
+    finished_ok = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, pedido, pasta_pedido, parent=None):
+        super().__init__(parent)
+        self.pedido = pedido
+        self.pasta_pedido = Path(pasta_pedido)
+        self._process = None
+        self._buffer = b""
+        self._stderr = b""
+        self._resultado = None
+        self._erro = ""
+        self.inicio = None
+
+    @property
+    def running(self):
+        return self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning
+
+    def start(self):
+        problemas = []
+        if not PYTHON_RECONHECIMENTO.is_file():
+            problemas.append(f"Python do reconhecimento não encontrado: {PYTHON_RECONHECIMENTO}")
+        if not SCRIPT_ALINHADOR_DEFINITIVO.is_file():
+            problemas.append(f"Motor C não encontrado: {SCRIPT_ALINHADOR_DEFINITIVO}")
+        if not motor_vosk_disponivel():
+            problemas.append(f"Modelo/pacote Vosk não encontrado: {PASTA_MODELO_VOSK}")
+        if problemas:
+            self.failed.emit("\n".join(problemas))
+            return False
+        self.pasta_pedido.mkdir(parents=True, exist_ok=True)
+        arquivo = self.pasta_pedido / f"pedido_motor_c_{uuid.uuid4().hex[:8]}.json"
+        arquivo.write_text(json.dumps(self.pedido, ensure_ascii=False), encoding="utf-8")
+        process = QProcess(self)
+        process.setProcessEnvironment(_ambiente_reconhecimento())
+        process.setWorkingDirectory(str(SCRIPT_ALINHADOR_DEFINITIVO.parent))
+        process.readyReadStandardOutput.connect(self._read_stdout)
+        process.readyReadStandardError.connect(self._read_stderr)
+        process.finished.connect(self._finished)
+        process.errorOccurred.connect(self._process_error)
+        self._process = process
+        self.inicio = time.time()
+        process.start(str(PYTHON_RECONHECIMENTO), ["-u", str(SCRIPT_ALINHADOR_DEFINITIVO), "--pedido", str(arquivo)])
+        return True
+
+    def cancel(self):
+        if self.running:
+            self._process.kill()
+            self._process.waitForFinished(3000)
+
+    def _read_stdout(self):
+        self._buffer += bytes(self._process.readAllStandardOutput())
+        while b"\n" in self._buffer:
+            raw, self._buffer = self._buffer.split(b"\n", 1)
+            try:
+                msg = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if msg.get("evento") == "concluido":
+                self._resultado = msg
+            elif msg.get("evento") == "erro":
+                self._erro = msg.get("texto", "")
+
+    def _read_stderr(self):
+        self._stderr = (self._stderr + bytes(self._process.readAllStandardError()))[-4000:]
+
+    def _process_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self._process = None
+            self.failed.emit("Não foi possível iniciar o Python do ambiente de reconhecimento (Motor C).")
+
+    def _finished(self, exit_code, exit_status):
+        self._read_stdout()
+        if exit_code == 0 and self._resultado is not None:
+            self._resultado["tempo_s"] = round(time.time() - (self.inicio or time.time()), 2)
+            self.finished_ok.emit(self._resultado)
+        else:
+            detalhe = self._erro or self._stderr.decode("utf-8", errors="replace").strip()[-600:]
+            self.failed.emit(detalhe or f"O Motor C terminou com código {exit_code}.")
 
 
 # --------------------------------------------------------------------------
