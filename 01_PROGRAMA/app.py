@@ -1598,11 +1598,7 @@ class ReportEditor(QFrame):
     def alter_field(self,field):
         if self.ai is None: return
         if self.voice_active() or self.ai.servico.ocupado or field not in self._dirty_fields: return
-        from ia.revisao_editor import signature,episode_signature
-        current=self.section_data()
-        if self._validated_voice==(signature(current),episode_signature(self.ai._projeto_atual())):
-            self.section['fields_ok_signature']=signature(current); self.refresh_alter(); self.ai.pagina.persist_draft('Seções verificadas.',[self.index-1]); return
-        instruction='O texto atual deste campo foi editado diretamente pelo usuário e é prioritário. Preserve sua intenção; adapte os demais campos e a narrativa existente apenas quando necessário.'
+        instruction='O texto atual deste campo foi editado pelo usuário e é prioritário. Preserve sua intenção; adapte os demais campos e a narrativa existente quando necessário. Verifique cronologia, causalidade, desfecho e personagens; se não houver narrativa completa, não a crie nesta etapa.'
         self.ai._iniciar_revisao(self,'manual',field,instruction)
 
     def prepare_recreate(self):
@@ -2530,19 +2526,17 @@ class RecordingPage(QWidget):
 
         # CÂMERA / MINI-PLAYER
         camera = Panel()
-        camera.setMinimumHeight(px(0))
+        camera.setMinimumHeight(px(440))
+        self.studio_camera_panel = camera
         # largura proporcional (sem mínimo imposto pelo conteúdo): evita
         # barra de rolagem horizontal em monitores menores
         camera.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        camera_header = QHBoxLayout()
-        camera_label = QLabel("Câmera — Pré-visualização")
-        camera_label.setObjectName("CameraBadge")
-        camera_header.addWidget(label_icon("video",size=px(18)))
-        camera_header.addWidget(camera_label)
-        camera_header.addStretch()
+        camera_footer = QHBoxLayout()
+        self.studio_camera_footer = camera_footer
         self.camera_status = QLabel("AGUARDANDO CÂMERA")
         self.camera_status.setObjectName("WaitingBadge")
-        camera_header.addWidget(self.camera_status)
+        self.camera_status.setWordWrap(True)
+        # Estado fica em linha própria para não comprimir a prévia. 
         camera_config=QPushButton();camera_config.icon_only('gear');camera_config.setToolTip('Configurar Câmera');camera_config.setFixedSize(px(32),px(32))
         def camera_options():
             settings=QSettings(); dialog=QDialog(self);dialog.setWindowTitle('Configurar Câmera');form=QFormLayout(dialog)
@@ -2553,18 +2547,16 @@ class RecordingPage(QWidget):
             if dialog.exec()==QDialog.DialogCode.Accepted:
                 for key,combo in fields:settings.setValue('camera/'+key,combo.currentText())
                 self.camera_bottom_label.setText(' | '.join(c.currentText() for _,c in fields)+' FPS • Captura real ainda não conectada')
-        camera_config.clicked.connect(camera_options);camera_header.addWidget(camera_config)
+        camera_config.clicked.connect(camera_options);camera_footer.addWidget(camera_config)
         self.back_to_camera_button = QPushButton("←  Voltar para Câmera")
         self.back_to_camera_button.setObjectName("SecondaryButton")
         self.back_to_camera_button.setVisible(False)
         self.back_to_camera_button.clicked.connect(self.return_to_camera)
-        camera_header.addWidget(self.back_to_camera_button)
-        camera.panel_layout.addLayout(camera_header)
+        self.camera_config_button = camera_config
 
         self.camera_stack = QStackedWidget()
-        self.camera_stack.setMinimumHeight(px(205))
-        self.camera_stack.setMaximumHeight(px(300))
-        self.camera_stack.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
+        self.camera_stack.setMinimumHeight(px(350))
+        self.camera_stack.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Expanding)
         self.camera_preview = QFrame()
         self.camera_preview.setObjectName("CameraPreview")
         preview_layout = QVBoxLayout(self.camera_preview)
@@ -2574,6 +2566,7 @@ class RecordingPage(QWidget):
         preview_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         preview_text = QLabel("CÂMERA — AGUARDANDO CONEXÃO")
         preview_text.setObjectName("PreviewText")
+        preview_text.setWordWrap(True)
         preview_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
         preview_layout.addWidget(preview_icon,0,Qt.AlignmentFlag.AlignHCenter)
         preview_layout.addWidget(preview_text)
@@ -2582,6 +2575,7 @@ class RecordingPage(QWidget):
         if MULTIMEDIA_AVAILABLE and QVideoWidget is not None:
             self.video_widget = QVideoWidget()
             self.video_widget.setObjectName("VideoPreview")
+            self.video_widget.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
             self.camera_stack.addWidget(self.video_widget)
             self.player = QMediaPlayer(self)
             self.audio_output = QAudioOutput(self)
@@ -2592,11 +2586,13 @@ class RecordingPage(QWidget):
         else:
             self.video_widget = None
 
-        camera.panel_layout.addWidget(self.camera_stack, 0)
+        camera.panel_layout.addWidget(self.camera_stack, 1)
         camera_bottom = QHBoxLayout()
         self.camera_bottom_label = QLabel(camera_caption())
         self.camera_bottom_label.setObjectName("Muted");self.camera_bottom_label.setWordWrap(True);self.camera_bottom_label.setMinimumHeight(px(35));self.camera_bottom_label.setStyleSheet("background:#26333e;padding:5px;border-radius:4px;")
-        camera_bottom.addWidget(self.camera_bottom_label, 1)
+        camera_footer.insertWidget(0, self.camera_bottom_label, 1)
+        camera_footer.insertWidget(1, self.camera_status)
+        camera_footer.addWidget(self.back_to_camera_button)
         self.player_controls = QWidget()
         player_controls_layout = QHBoxLayout(self.player_controls)
         player_controls_layout.setContentsMargins(0, 0, 0, 0)
@@ -2621,36 +2617,39 @@ class RecordingPage(QWidget):
         player_controls_layout.addWidget(self.player_time_label)
         self.player_controls.setVisible(False)
         camera_bottom.addWidget(self.player_controls, 2)
+        camera.panel_layout.addLayout(camera_footer)
         camera.panel_layout.addLayout(camera_bottom)
 
         # ÁUDIO
         audio = Panel()
         audio_title=QLabel("Áudio"); audio_title.setObjectName("PanelTitle"); audio_header=QHBoxLayout();audio_header.addWidget(label_icon('headphones'));audio_header.addWidget(audio_title,1);audio.panel_layout.addLayout(audio_header)
-        audio.setFixedWidth(px(235))
+        audio.setMinimumWidth(px(235))
+        self.studio_audio_panel = audio
         audio.setMinimumHeight(0)
         self.audio_device_label = QLabel("Aguardando dispositivo")
         self.audio_device_label.setObjectName("Muted")
         self.audio_device_label.setWordWrap(True)
-        self.audio_device_label.setMinimumHeight(px(40))
+        self.audio_device_label.setFixedHeight(px(24))
         self.audio_device_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         audio.panel_layout.addWidget(self.audio_device_label)
 
         meter = QWidget()
-        meter_layout = QHBoxLayout(meter)
-        meter_layout.setContentsMargins(px(16), px(4), px(16), px(4))
-        meter_layout.setSpacing(px(7))
+        meter_layout = QVBoxLayout(meter)
+        meter_layout.setContentsMargins(0, px(4), 0, px(4))
+        meter_layout.setSpacing(px(5))
+        meter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         for _ in range(2):
             column = QWidget()
-            col_layout = QVBoxLayout(column)
+            col_layout = QHBoxLayout(column)
             col_layout.setContentsMargins(0, 0, 0, 0)
             col_layout.setSpacing(px(4))
             segments = []
             for _ in range(9):
                 segment = QFrame()
                 segment.setObjectName("MeterInactive")
-                segment.setFixedHeight(px(10))
+                segment.setFixedHeight(px(8))
                 col_layout.addWidget(segment)
-                segments.append(segment)
+                segments.insert(0, segment)
             self.meter_columns.append(segments)
             meter_layout.addWidget(column, 1)
         audio.panel_layout.addWidget(meter, 0)
@@ -2659,7 +2658,7 @@ class RecordingPage(QWidget):
         self.audio_status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.audio_status_label.setWordWrap(True)
         # alturas fixas: mudanças de texto nunca movem as caixas
-        self.audio_status_label.setFixedHeight(px(54))
+        self.audio_status_label.setFixedHeight(px(34))
         self._audio_status_style = None
         audio.panel_layout.addWidget(self.audio_status_label)
         self.audio_level_label = QLabel("— dBFS")
@@ -2670,13 +2669,18 @@ class RecordingPage(QWidget):
         self.audio_level_label.hide()
         # Modo de detecção de voz + calibração do ruído (Fase F)
         mode_row = QHBoxLayout()
-        mode_row.setSpacing(px(4))
+        mode_row.setSpacing(px(5))
         self.voice_mode_combo = QComboBox()
         self.voice_mode_combo.setToolTip(
             "Sensibilidade da detecção de voz (indicadores e acompanhamento visual).\n"
             "Não altera o áudio gravado nem o reconhecimento usado na montagem.")
         for key, cfg in servicos_voz.AudioEngine.MODOS_DETECCAO.items():
-            if key==self.engine.detection_mode or "suave" not in cfg["rotulo"].lower(): self.voice_mode_combo.addItem(cfg["rotulo"], key)
+            if key in ("normal", "sussurro") or key == self.engine.detection_mode:
+                self.voice_mode_combo.addItem({"normal": "Voz Normal", "sussurro": "Sussurro"}.get(key, cfg["rotulo"]), key)
+        self.voice_mode_combo.setMinimumHeight(px(34))
+        self.voice_mode_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.voice_mode_combo.ensurePolished()
+        self.voice_mode_combo.setMinimumWidth(self.voice_mode_combo.sizeHint().width() + px(8))
         index = self.voice_mode_combo.findData(self.engine.detection_mode)
         self.voice_mode_combo.setCurrentIndex(max(0, index))
         self.voice_mode_combo.currentIndexChanged.connect(self.change_voice_mode)
@@ -2694,10 +2698,15 @@ class RecordingPage(QWidget):
         configure_mic.clicked.connect(self.configure_microphone)
         configure_mic.icon_only("gear");configure_mic.setToolTip("Configurar Microfone");configure_mic.setFixedSize(px(32),px(32));audio_header.addWidget(configure_mic)
 
+        audio.ensurePolished()
+        audio.panel_layout.activate()
+        audio.setMinimumWidth(max(px(285), audio.panel_layout.sizeHint().width() + px(24)))
+
         # HISTÓRIAS DO PROJETO
         stories = Panel()
-        stories.setMinimumWidth(px(330))
+        stories.setMinimumWidth(px(285))
         stories.setMinimumHeight(px(270))
+        self.studio_stories_panel = stories
         stories_header = QHBoxLayout()
         stories_title = QLabel("Histórias da Sessão")
         stories_header.addWidget(label_icon("file",size=px(18)))
@@ -2706,8 +2715,8 @@ class RecordingPage(QWidget):
         load_project = QPushButton("▰  Carregar Projeto")
         load_project.setObjectName("SmallRedButton")
         load_project.clicked.connect(self.load_project_dialog)
-        stories_header.addWidget(load_project)
         stories.panel_layout.addLayout(stories_header)
+        stories.panel_layout.addWidget(load_project)
         self.project_name_label = QLabel("Nenhum projeto carregado")
         self.project_name_label.setObjectName("Muted")
         stories.panel_layout.addWidget(self.project_name_label)
@@ -2716,14 +2725,28 @@ class RecordingPage(QWidget):
         self.story_list_layout.setContentsMargins(0, 0, 0, 0)
         self.story_list_layout.setSpacing(px(7))
         self.story_list_layout.addStretch()
-        stories.panel_layout.addWidget(self.story_list_widget, 1)
-        for panel in (camera,audio,stories):
-            panel.setSizePolicy(panel.sizePolicy().horizontalPolicy(),QSizePolicy.Policy.Maximum)
-        top.addWidget(camera, 5)
-        top.addWidget(audio, 1)
-        top.addWidget(stories, 3)
+        self.story_scroll = QScrollArea()
+        self.story_scroll.setObjectName("SessionStoryScroll")
+        self.story_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.story_scroll.setWidgetResizable(True)
+        self.story_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.story_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.story_scroll.setStyleSheet("QScrollArea#SessionStoryScroll{background:transparent;border:none;} QScrollArea#SessionStoryScroll QScrollBar:vertical{width:6px;background:#26343e;margin:0;} QScrollArea#SessionStoryScroll QScrollBar::handle:vertical{background:#ce4a51;min-height:22px;border-radius:3px;} QScrollArea#SessionStoryScroll QScrollBar::add-line:vertical,QScrollArea#SessionStoryScroll QScrollBar::sub-line:vertical{height:0px;}")
+        self.story_scroll.setWidget(self.story_list_widget)
+        stories.panel_layout.addWidget(self.story_scroll, 1)
+        camera.setMinimumHeight(px(500))
+        audio.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        stories.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        side = QWidget()
+        side_layout = QVBoxLayout(side)
+        side_layout.setContentsMargins(0, 0, 0, 0)
+        side_layout.setSpacing(px(12))
+        side_layout.addWidget(audio, 0)
+        side_layout.addWidget(stories, 1)
+        self.studio_side_panel = side
+        top.addWidget(camera, 7)
+        top.addWidget(side, 3)
         content_layout.addLayout(top, 0)
-        top.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         # ESTRUTURA DA GRAVAÇÃO
         stages_panel = Panel("Estrutura da Gravação")
@@ -2985,7 +3008,10 @@ class RecordingPage(QWidget):
     def refresh_stories(self):
         clear_layout(self.story_list_layout)
         self.story_buttons = []
+        self.story_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.story_scroll.verticalScrollBar().setValue(0)
         if not self.current_project:
+            self.story_scroll.setMinimumHeight(0)
             label = QLabel("Carregue um episódio para inserir seus relatos nesta sessão.")
             label.setObjectName("Muted")
             label.setWordWrap(True)
@@ -3005,6 +3031,12 @@ class RecordingPage(QWidget):
             self.story_buttons.append(button)
         self.story_list_layout.addStretch()
         if sections:
+            # A lista tem altura minima limitada a quatro cartoes, nunca a todos.
+            visible = self.story_buttons[:4]
+            height = sum(max(b.minimumHeight(), b.sizeHint().height()) for b in visible)
+            height += max(0, len(visible)-1)*self.story_list_layout.spacing()
+            self.story_scroll.setMinimumHeight(height)
+            self.story_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded if len(sections)>4 else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self.select_section(min(self.selected_section_index, len(sections) - 1))
 
     def refresh_stages(self):
@@ -3019,17 +3051,28 @@ class RecordingPage(QWidget):
 
         for position, (icon, name, detail, section_index) in enumerate(stage_specs):
             button = QPushButton()
-            button.setObjectName("ActiveStage" if section_index == self.selected_section_index and section_index is not None else "StageButton")
+            button.setProperty("edgeStage", section_index is None)
+            button.setObjectName("EdgeStage" if section_index is None else "ActiveStage" if section_index == self.selected_section_index else "StageButton")
             button.setMinimumHeight(px(68))
+            button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
             button_layout = QVBoxLayout(button)
             button_layout.setContentsMargins(px(4), px(4), px(4), px(4))
             main_line = QLabel(name)
             main_line.setObjectName("StageMain")
             main_line.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            main_line.setWordWrap(True)
+            main_line.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
+            main_line.setToolTip(name)
             detail_line = QLabel(detail)
             detail_line.setObjectName("StageDetail")
             detail_line.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            main_row=QHBoxLayout();main_row.setContentsMargins(0,0,0,0);main_row.addWidget(label_icon("play" if icon=="▶" else "flag" if icon=="⚑" else "file",size=px(14)));main_row.addWidget(main_line,1);button_layout.addLayout(main_row)
+            main_row=QHBoxLayout();main_row.setContentsMargins(0,0,0,0)
+            main_row.setSpacing(px(3))
+            symbol=label_icon("play" if icon=="▶" else "flag" if icon=="⚑" else "file",size=px(14))
+            main_row.addWidget(symbol,0,Qt.AlignmentFlag.AlignVCenter)
+            main_row.addWidget(main_line,1)
+            main_row.addSpacing(px(14))  # contrapeso do icone: texto centralizado
+            button_layout.addLayout(main_row,1)
             button_layout.addWidget(detail_line)
             if section_index is not None:
                 button.clicked.connect(lambda checked=False, i=section_index: self.select_section(i))
@@ -3040,7 +3083,7 @@ class RecordingPage(QWidget):
 
     def select_non_story_stage(self, position):
         for index, button in enumerate(self.stage_buttons):
-            button.setObjectName("ActiveStage" if index == position else "StageButton")
+            button.setObjectName(("ActiveEdgeStage" if index == position else "EdgeStage") if button.property("edgeStage") else ("ActiveStage" if index == position else "StageButton"))
             button.style().unpolish(button)
             button.style().polish(button)
 
@@ -3878,13 +3921,25 @@ class RecordingPage(QWidget):
         servicos_voz.LOG.info("Microfone aplicado à captura: %s", name)
         self.update_microphone_label()
 
-    def update_microphone_label(self):
+    def _studio_microphone_name(self):
         if self.engine.device is None:
-            self.audio_device_label.setText("Nenhum microfone detectado")
-        else:
-            active = "captura ativa" if self.engine.monitoring else "captura parada"
-            self.audio_device_label.setText(
-                f"{self.engine.device_name}\nWAV 48 kHz · mono · 16 bits · {active}")
+            return "Sem microfone"
+        full = str(self.engine.device_name or "Microfone")
+        if "fifine" in full.casefold():
+            return "Fifine"
+        if "realtek" in full.casefold():
+            return "Realtek"
+        short = re.sub(r"^(microfone|microphone|mic)\s*\(?", "", full, flags=re.I).strip(" ()") or full
+        return short if len(short) <= 22 else short[:19] + "…"
+
+    def _studio_refresh_device_label(self):
+        name = self._studio_microphone_name()
+        state = " ativo" if self.engine.device is not None and self.engine.monitoring else ""
+        self.audio_device_label.setText(name + state)
+        self.audio_device_label.setToolTip(str(self.engine.device_name or "Sem microfone") if self.engine.device is not None else "Sem microfone")
+
+    def update_microphone_label(self):
+        self._studio_refresh_device_label()
         self._engine_state_changed(*self.engine.state)
 
     def _audio_inputs_changed(self):
@@ -3910,8 +3965,12 @@ class RecordingPage(QWidget):
         if code == "capturando" and self.session is not None:
             self._update_recording_time(self.engine.seconds)
             return
+        self._studio_refresh_device_label()
         prefix = {"voz": "●  ", "erro": "⚠  ", "desconectado": "⚠  "}.get(code, "●  ")
-        self.audio_status_label.setText(prefix + text)
+        short_status = {"aguardando": "Sem voz" if self.engine.monitoring else "Captura parada",
+                        "selecionado": "Selecionado", "voz": "Voz detectada",
+                        "desconectado": "Desconectado", "erro": "Erro de áudio"}
+        self.audio_status_label.setText(prefix + short_status.get(code, text))
         self.audio_status_label.setToolTip(text)
         self._set_audio_status_style(f"color:{colors.get(code, '#AAB5C0')};font-weight:bold;")
 
@@ -3972,15 +4031,14 @@ class RecordingPage(QWidget):
             return int(round(9 * max(0.0, min(1.0, (value - low) / (high - low)))))
         lit = segments_for(rms_display)
         hold_lit = segments_for(hold)
-        key = (lit, hold_lit if hold_lit > lit else 0)
+        key = (lit, 0)  # sem marcador isolado de pico
         for column_index, column in enumerate(self.meter_columns):
             if key == self._meter_lit[column_index]:
                 continue
             self._meter_lit[column_index] = key
             for position, segment in enumerate(column):
                 from_bottom = len(column) - 1 - position
-                marker = key[1] and from_bottom == key[1] - 1
-                if from_bottom >= lit and not marker:
+                if from_bottom >= lit:
                     name = "MeterInactive"
                 elif from_bottom >= 8:
                     name = "MeterRed"
@@ -5197,7 +5255,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.store = store
         self.prompt_store = PromptStore(store.directory)
-        self.setWindowTitle("ARQUIVO RESTRITO — Fábrica de Vídeos | R3.2")
+        self.setWindowTitle("ARQUIVO RESTRITO — Fábrica de Vídeos | R3.6A")
         self.resize(px(1600), px(900))
         self.setMinimumSize(px(1100), px(700))
 
@@ -5536,12 +5594,17 @@ QLabel { background-color: transparent; color: #E8E9EC; }
     border-radius: 8px; padding: 8px 12px; font-weight: bold;
 }
 #SmallRedButton:hover, #PrimaryButton:hover { background-color: #D71924; }
-#StageButton, #ActiveStage {
+#StageButton, #ActiveStage, #EdgeStage, #ActiveEdgeStage {
     border-radius: 9px; padding: 6px; min-width: 92px;
 }
 #StageButton { background-color: #19232D; color: #F0F0F0; border: 1px solid #384552; }
 #StageButton:hover { background-color: #273544; }
 #ActiveStage { background-color: #49171B; color: #FFB9BA; border: 1px solid #B01C25; }
+#EdgeStage, #ActiveEdgeStage { background-color:#F6E4A1; border:1px solid #D9BE64; color:#493B17; }
+#ActiveEdgeStage { background-color:#F6E4A1; border:2px solid #BA731B; }
+#EdgeStage:hover { background-color:#F9EDBB; }
+#EdgeStage QLabel#StageMain, #ActiveEdgeStage QLabel#StageMain { color:#493B17; }
+#EdgeStage QLabel#StageDetail, #ActiveEdgeStage QLabel#StageDetail { color:#594B26; }
 #StageMain { color: #F5F5F5; font-size: 14px; font-weight: bold; }
 #StageDetail { color: #B4BDC6; font-size: 11px; }
 #Teleprompter { background-color: #0B1219; color: #E8E9EC; border: 1px solid #273744; border-radius: 8px; padding: 7px; }

@@ -656,6 +656,9 @@ class EpisodioIA(QObject):
     def _iniciar_revisao(self,editor,modo,campo="summary",instrucao=""):
         if editor.has_pending_names():
             QMessageBox.information(self.pagina,"Nomes Pendentes","Aprove os nomes antes da revisão."); return
+        if modo=="voz_campo":
+            instrucao, ok = QInputDialog.getMultiLineText(editor,"Conferir instrução por voz","Confira ou corrija o texto reconhecido antes de enviar ao Gemini:",instrucao)
+            if not ok or not instrucao.strip(): return False
         dados=editor.section_data()
         if not all((dados.get(k) or "").strip() for k in ("summary","terror","ending")):
             QMessageBox.information(self.pagina,"Ficha Incompleta","Preencha Resumo, Partes de Terror e Final antes de revisar."); return
@@ -664,7 +667,7 @@ class EpisodioIA(QObject):
         hist,_=self._historico()
         args={"projeto":self._projeto_atual(),"indice":editor.index-1,"prompt_mestre":texto,"secao_atual":dados,"modo":modo,"campo":campo,"instrucao":instrucao,"historico_txt":hist}
         if self._executar("revisao_editor",rev.tarefa_editar_campo if modo=="voz_campo" else rev.tarefa_revisar,args,[dados["id"]],prompt_info=info):
-            if modo=="harmonia": editor.harmony_status.setText("VERIFICANDO HARMONIA..."); editor.update_harmony()
+            if modo in ("harmonia","manual"): editor.harmony_status.setText("VERIFICANDO HARMONIA..."); editor.update_harmony()
             return True
         return False
 
@@ -698,6 +701,9 @@ class EpisodioIA(QObject):
         editor.apply_section(nova); self.pagina.persist_draft('Personagens aprovados e integrados.',[idx])
 
     def validar_salvamento(self,editor):
+        if modo=="voz_campo":
+            instrucao, ok = QInputDialog.getMultiLineText(editor,"Conferir instrução por voz","Confira ou corrija o texto reconhecido antes de enviar ao Gemini:",instrucao)
+            if not ok or not instrucao.strip(): return False
         dados=editor.section_data()
         if not all((dados.get(k) or "").strip() for k in ("summary","terror","ending")): return True
         if dados.get("originality_signature")==rev.episode_signature(self._projeto_atual()): return True
@@ -763,18 +769,21 @@ class EpisodioIA(QObject):
             editor.apply_section(nova)
             if editor._voz: editor._voz.idle(); editor._voz.deleteLater(); editor._voz=None
             self.pagina.persist_draft('Campo atualizado. Clique em Alterar para adaptar o relato inteiro.',[idx]); return
+        if not resultado.get('harmonia_verificada'):
+            editor.harmony_status.setText("Aguardando verificação de harmonia"); editor.update_harmony()
+            QMessageBox.warning(self.pagina,"Revisão não confirmada","A conferência de coerência não foi concluída. Nenhum resultado aplicado."); return
         nova.setdefault("versions",[]).append(_versao(atual,"Antes da revisão contextual"))
-        nova["harmony_status"]="O RELATO ESTÁ HARMONIOSO" if par.get("modo")=="harmonia" and not conflicts else "Aguardando verificação de harmonia"
+        nova["harmony_status"]="O RELATO ESTÁ HARMONIOSO" if par.get("modo")=="harmonia" else "Aguardando verificação de harmonia"
         nova["originality_signature"]=resultado.get("novo_contexto", ""); nova["originality_exceptions"]=conflicts if escolha=="manter" else []
         nova["card_topic_source"]=rd.assinatura_ficha(nova)
         nova.setdefault("ia_geracoes",[]).append(self._registro_geracao(tarefa,"revisao_editor"))
         nova.pop('fields_ok_signature',None)
         modo=par.get('modo')
-        if modo=='manual': nova['fields_ok_signature']=rev.signature(nova);nova['pending_fields']=[]
+        if modo in ('manual','harmonia','voz'): nova['fields_ok_signature']=rev.signature(nova);nova['pending_fields']=[]
         editor.apply_section(nova)
         if modo=='voz': editor._validated_voice=(rev.signature(editor.section_data()),rev.episode_signature(self._projeto_atual()))
         if editor._voz: editor._voz.idle(); editor._voz.deleteLater(); editor._voz=None
-        self.pagina.persist_draft("Revisão aplicada; versão anterior preservada.",[idx])
+        self.pagina.persist_draft("Harmonia verificada; versão anterior preservada." if modo=="harmonia" else "Ficha e história sincronizadas; versão anterior preservada.",[idx])
 
     def _aviso_auditoria_geracao(self,resultado,indices):
         if not resultado.get("auditoria_ok",False):

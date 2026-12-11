@@ -70,23 +70,50 @@ def tarefa_auditar(ctx,projeto,indice,prompt_mestre,historico_txt=''):
     return {'conflitos':conflitos,'assunto_card':topics.get(indice+1,''),'assinatura':signature(projeto['sections'][indice]),'contexto':episode_signature(projeto)}
 
 def tarefa_revisar(ctx,projeto,indice,prompt_mestre,secao_atual,modo='harmonia',campo='summary',instrucao='',historico_txt=''):
-    s=secao_atual
-    outros='\n\n'.join(r.ficha_texto(x,i+1)+'\n'+json.dumps(x.get('ia_meta',{}),ensure_ascii=False) for i,x in enumerate(projeto['sections']) if i!=indice)
-    ps=paragraphs(s.get('narrative'))
-    numerados='\n\n'.join(f'[{i}] {p}' for i,p in enumerate(ps,1))
-    pedido=(f'ETAPA: REVISÃO DO RELATO {indice+1}, modo {modo}.\n'
-      'Analise os três blocos e TODOS os parágrafos da história, sequência temporal e causal, deslocamentos, posições, personagens, inconsistências, duplicações e transições. Preserve voz, estilo e acontecimentos válidos. Não altere nomes, gênero, idade ou papéis nesta operação. Cada bloco deve ser um parágrafo substancial e concreto.\n'
-      'Retorne summary/terror/ending completos, assunto_card com 2 a 6 palavras (frase nominal, sem verbo narrativo) descrevendo a premissa (não o início da história), edicoes: apenas os parágrafos numerados que necessitam substituição (índice original e texto integral do parágrafo), ordem: lista vazia se não mudar ordem, ou permutação completa dos índices originais. Nunca omita parágrafo, não gere narrativa se ainda não houver. alteracoes: lista breve do que mudou. Se não houver mudança, mantenha campos e parágrafos idênticos. Não altere outros relatos.\n'
-      + ('COMANDO DO USUÁRIO (prioridade no campo '+campo+'): '+instrucao+'\nAdapte os outros campos e a história somente quando indispensável.\n' if modo!='harmonia' else 'Verifique o relato inteiro sem privilegiar um campo.\n')
-      +f'RELATO ATUAL:\n{r.ficha_texto(s,indice+1)}\nHISTÓRIA NUMERADA:\n{numerados or "Ainda não escrita"}\nOUTROS RELATOS (para exclusividade):\n{outros}')
-    ctx.progresso(atual=0,total=2,descricao='Revisando a história e a ficha inteira')
-    res=r.extrair_json(ctx.gerar(r.mensagens(prompt_mestre,pedido),max_tokens=8192,esquema=REVIEW_SCHEMA,rotulo='revisao_contextual')['texto'])
-    nova=apply_revision(s,res)
+    s=copy.deepcopy(secao_atual)
+    campos=('summary','terror','ending')
+    fixos=set(s.get('pending_fields') or []) & set(campos)
+    if modo=='manual' and campo in campos: fixos.add(campo)
+    # A revisão independente não pode desfazer uma alteração ainda pendente.
+    bloqueados={k:s[k] for k in campos if k in fixos}
+    def ficha_completa(sec):
+        ps=paragraphs(sec.get('narrative'))
+        return r.ficha_texto(sec,indice+1)+'\nHISTÓRIA NUMERADA:\n'+('\n\n'.join(f'[{i}] {v}' for i,v in enumerate(ps,1)) or 'Ainda não escrita.')
+    regras=('Preserve os personagens, a voz narrativa, o estilo, a duração aproximada e todos os acontecimentos não afetados. '
+        'Os campos explicitamente fixados pelo usuário são a fonte de verdade SEMÂNTICA: preserve acontecimentos, intenção, desfecho e detalhes solicitados. Pode ajustar palavras, pronomes, gênero e concordância para manter coerência. A identidade atual de cada personagem prevalece sobre referências antigas. '
+        'Se o final, ações ou consequências divergirem da história completa, substitua TODOS os parágrafos afetados, inclusive referências anteriores e posteriores. '
+        'Não basta mudar a ficha nem declarar que a história está coerente. Confira cronologia, causa e efeito, nomes, concordância, transições e desfecho. '
+        'Retorne summary, terror, ending completos; assunto_card curto; edicoes com índice original e texto integral de cada parágrafo alterado; '
+        'ordem vazia ou permutação completa; alteracoes com descrição concreta. Não elimine parágrafos. '
+        'Se não existir narrativa, não crie uma. Se nada precisar mudar, preserve o texto exatamente.')
+    def revisar(sec,extra):
+        pedido=('ETAPA: HARMONIZAÇÃO CONTEXTUAL DO RELATO, modo '+modo+'.\n'+regras+'\n'+extra+'\nCAMPOS FIXOS: '+json.dumps(bloqueados,ensure_ascii=False)+'\n'+ficha_completa(sec))
+        res=r.extrair_json(ctx.gerar(r.mensagens(prompt_mestre,pedido),max_tokens=8192,esquema=REVIEW_SCHEMA,rotulo='revisao_contextual')['texto'])
+        nova=apply_revision(sec,res)
+        return nova,res.get('alteracoes',[])
+    ctx.progresso(atual=0,total=3,descricao='Sincronizando ficha e história completa')
+    nova,mudancas=revisar(s,instrucao or 'Verifique a coerência global sem privilegiar um campo não fixado.')
+    esquema=obj({'problemas':arr(STR)})
+    def conferir(sec):
+        pedido=('ETAPA: VERIFICAÇÃO INDEPENDENTE DE COERÊNCIA. Compare a ficha e cada parágrafo integral. '
+                'Liste somente contradições concretas, identificando campos e parágrafos, em problemas. '
+                'Confira especialmente se o desfecho e suas consequências coincidem e se a sequência cronológica é válida. '
+                'Verifique também a preservação SEMÂNTICA de cada campo editado (não exija identidade literal), a instrução original, nomes e gênero de TODOS os personagens segundo a ficha atual, inclusive artigos, pronomes, profissão, adjetivos e plurais. Não aceite mudança de fatos solicitados. Se não houver contradições, devolva lista vazia. Não exija narrativa quando ainda não escrita.\nCAMPOS EDITADOS: '+json.dumps(bloqueados,ensure_ascii=False)+'\nINSTRUÇÃO: '+instrucao+'\n'+ficha_completa(sec))
+        res=r.extrair_json(ctx.gerar(r.mensagens(prompt_mestre,pedido),max_tokens=2048,esquema=esquema,rotulo='verificacao_harmonia')['texto'])
+        problemas=res.get('problemas')
+        if not isinstance(problemas,list) or any(not isinstance(x,str) or not x.strip() for x in problemas): raise ValueError('Verificação de harmonia inválida.')
+        return problemas
+    ctx.progresso(atual=1,total=3,descricao='Conferindo a coerência da versão proposta')
+    problemas=conferir(nova)
+    if problemas:
+        nova,mais=revisar(nova,instrucao+'\nCorrija estas contradições específicas: '+json.dumps(problemas,ensure_ascii=False))
+        mudancas=list(mudancas)+list(mais)
+        if conferir(nova): raise ValueError('Ainda há inconsistências após a segunda revisão. Nenhuma alteração aplicada; tente novamente.')
     candidato=copy.deepcopy(projeto); candidato['sections'][indice]=nova
-    ctx.progresso(atual=1,total=2,descricao='Conferindo exclusividade dos acontecimentos')
+    ctx.progresso(atual=2,total=3,descricao='Conferindo exclusividade dos acontecimentos')
     conflicts=verify(ctx,candidato,prompt_mestre,[indice+1],historico_txt)
-    ctx.progresso(atual=2,total=2,descricao='Revisão concluída')
-    return {'secao':nova,'assinatura':signature(s),'contexto':episode_signature(projeto),'novo_contexto':episode_signature(candidato),'conflitos':conflicts,'alteracoes':res.get('alteracoes',[])}
+    ctx.progresso(atual=3,total=3,descricao='Revisão e conferência concluídas')
+    return {'secao':nova,'assinatura':signature(s),'contexto':episode_signature(projeto),'novo_contexto':episode_signature(candidato),'conflitos':conflicts,'alteracoes':mudancas,'harmonia_verificada':True}
 
 def _audit_generation(ctx,projeto,prompt_mestre,indices,history):
     try: return {'conflitos':verify(ctx,projeto,prompt_mestre,indices,history),'auditoria_ok':True}
@@ -116,7 +143,13 @@ def tarefa_personagens(ctx,projeto,indice,prompt_mestre,secao_atual,candidato_no
     s=candidato_nomes
     ps=paragraphs(s.get('narrative'))
     personagens=s.get('characters',[])
-    pedido=('ETAPA: aprovar nova composição dos personagens. A lista NOVA é obrigatória. Integre cada novo personagem de forma orgânica, respeite profissão/papel já especificado na ficha ou deduza uma função coerente se ausente. Ajuste pronomes, gênero e concordância, cenas, diálogos e consequências. Remova referências aos personagens excluídos, preservando enredo, estilo e partes não afetadas. Não acrescente nomes além dos aprovados. O protagonista não se apresenta pelo próprio nome. Retorne summary, terror, ending, assunto_card curto (2–6 palavras, frase nominal sem verbo narrativo), personagens com nome, gênero e função coerentes para todos os personagens aprovados, edicoes somente para parágrafos que precisam mudar (índice original, texto integral; se necessário, acrescente cenas dentro de uma substituição), ordem vazia ou permutação de TODOS os índices originais, alteracoes. Não gere história se ela ainda não existir.\n'
+    # Cadastro aprovado é a fonte de verdade, inclusive se a lista antiga estiver desatualizada.
+    roles={x.get('nome'):x.get('funcao','') for x in personagens}
+    roster={n:'Feminino' for n in s.get('female_names',[])}
+    roster.update({n:'Masculino' for n in s.get('male_names',[])})
+    if s.get('protagonist'): roster[s['protagonist']]=s.get('protagonist_gender','Feminino')
+    personagens=[{'nome':n,'genero':g,'funcao':roles.get(n,'')} for n,g in roster.items()]
+    pedido=('ETAPA: aprovar nova composição dos personagens. A lista NOVA é obrigatória e prevalece sobre qualquer nome, gênero ou função gramatical antigos. Corrija cada referência individual e coletiva, inclusive todos os grupos que passaram de homens para mulheres ou vice-versa. Corrija também a flexão da profissão do protagonista. Preserve os acontecimentos e os gêneros de pessoas não alteradas. Integre cada novo personagem de forma orgânica, respeite profissão/papel já especificado na ficha ou deduza uma função coerente se ausente. Ajuste pronomes, gênero e concordância, cenas, diálogos e consequências. Remova referências aos personagens excluídos, preservando enredo, estilo e partes não afetadas. Não acrescente nomes além dos aprovados. O protagonista não se apresenta pelo próprio nome. Retorne summary, terror, ending, assunto_card curto (2–6 palavras, frase nominal sem verbo narrativo), personagens com nome, gênero e função coerentes para todos os personagens aprovados, edicoes somente para parágrafos que precisam mudar (índice original, texto integral; se necessário, acrescente cenas dentro de uma substituição), ordem vazia ou permutação de TODOS os índices originais, alteracoes. Não gere história se ela ainda não existir.\n'
       + 'LISTA ANTERIOR: '+json.dumps(roster_anterior,ensure_ascii=False)+'\nLISTA NOVA: '+json.dumps(personagens,ensure_ascii=False)
       +'\nFICHA ATUAL:\n'+r.ficha_texto(s,indice+1)+'\nHISTÓRIA NUMERADA:\n'+'\n\n'.join(f'[{i}] {p}' for i,p in enumerate(ps,1)))
     ctx.progresso(atual=0,total=2,descricao='Integrando personagens ao relato')
@@ -132,6 +165,13 @@ def tarefa_personagens(ctx,projeto,indice,prompt_mestre,secao_atual,candidato_no
         for n in added-{s.get('protagonist','')}:
             if not re.search(r'(?<!\w)'+re.escape(n)+r'(?!\w)',new['narrative'],re.I): raise ValueError('Personagem novo não localizado na narrativa: '+n)
     new['characters']=returned
+    for person in returned:
+        if person['nome']==new.get('protagonist') and person['funcao'].strip().casefold()!='protagonista':
+            new['protagonist_profession']=person['funcao'].strip()
+    # Segunda verificação usa o cadastro novo e não a ficha antiga.
+    audit='ETAPA: verificar integração de personagens. Liste problemas concretos de nome, gênero, artigos, pronomes, profissões, plurais, referências a excluídos e coerência entre campos e narrativa. Cadastro aprovado: '+json.dumps(personagens,ensure_ascii=False)+'\n'+r.ficha_texto(new,indice+1)+'\n'+(new.get('narrative') or '')
+    check=r.extrair_json(ctx.gerar(r.mensagens(prompt_mestre,audit),max_tokens=2048,esquema=obj({'problemas':arr(STR)}),rotulo='verificacao_personagens')['texto'])
+    if check.get('problemas')!=[]: raise ValueError('A conferência dos personagens apontou inconsistências; nenhuma revisão aplicada. Revise a proposta e tente novamente.')
     new['approved_roster']={'female':new['female_names'],'male':new['male_names'],'protagonist':new['protagonist'],'gender':new['protagonist_gender']}
     new.pop('fields_ok_signature',None)
     candidate=copy.deepcopy(projeto);candidate['sections'][indice]=new
@@ -145,7 +185,7 @@ def tarefa_editar_campo(ctx,projeto,indice,prompt_mestre,secao_atual,modo='voz_c
     schema=obj({'texto':STR})
     pedido=('ETAPA: EDITAR SOMENTE UM CAMPO DA FICHA. Não escreva a história completa. '
             'Responda somente o novo parágrafo do campo indicado, substancial e concreto, sem mudar os outros campos. '
-            'A instrução do usuário é a prioridade; as consequências serão harmonizadas em outra etapa. '
+            'A instrução confirmada pelo usuário é a prioridade. Execute cada detalhe explicitamente pedido, preserve o restante do campo, não invente acontecimentos, não confunda nomes nem gênero e não substitua a intenção por uma alternativa. As consequências serão harmonizadas em outra etapa. '
             f'CAMPO: {campo}\nINSTRUÇÃO: {instrucao}\nFICHA: '+r.ficha_texto(secao_atual,indice+1))
     ctx.progresso(descricao='Editando somente o campo selecionado')
     res=r.extrair_json(ctx.gerar(r.mensagens(prompt_mestre,pedido),max_tokens=1800,esquema=schema,rotulo='edicao_campo')['texto'])
